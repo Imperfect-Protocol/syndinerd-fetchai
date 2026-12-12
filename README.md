@@ -36,14 +36,14 @@ For **One Text Away**, build straight from Linq's official documentation and dev
 - **Official iMessage docs for your coding agent (`llms.txt`):** [docs.linqapp.com/channel/imessage/llms.txt](https://docs.linqapp.com/channel/imessage/llms.txt)
 - **Official AI Agent plugin (`linq-ai`):** [github.com/linq-team/linq-ai](https://github.com/linq-team/linq-ai)
 - **Official CLI (`@linqapp/cli`):** [npmjs.com/package/@linqapp/cli](https://www.npmjs.com/package/@linqapp/cli) (`npx @linqapp/cli`)
-- **Official Merry Shipmas Sandbox signup:** [dashboard.linqapp.com/sandbox-signup](https://dashboard.linqapp.com/sandbox-signup/?utm_source=sales_team&utm_medium=Ray_Hasebroock)
+- **Official Merry Shipmas Sandbox signup:** [linqapp.com/s/events/merry-shipmas](https://linqapp.com/s/events/merry-shipmas) (extended event access runs **Dec 11, 2026 through Jan 1, 2027 PT**)
 
 Follow the 3-stage Linq path:
-1. **Prototype and debug locally** with `@linqapp/cli`, the official `linq-ai` plugin, and `llms.txt` (does not spend your 100 sandbox messages).
-2. **Go live to outside users** on **Sun 13 Dec** via the official Merry Shipmas Sandbox link above (stays live through **Sun 20 Dec**). Include a one-tap `sms:+1...?&body=START` button on your companion page so testers text first (avoids Error 2008) and wire hashed user telemetry from `/ms/build` -> **Connect your app**.
-3. **Past 100 messages:** graduate to a paid Linq plan that keeps your exact same phone number.
+1. **Prototype and debug locally** with `@linqapp/cli`, the official `linq-ai` plugin, and `llms.txt` (you can prototype from a computer without an iPhone).
+2. **Claim your Merry Shipmas Sandbox number** at [linqapp.com/s/events/merry-shipmas](https://linqapp.com/s/events/merry-shipmas) (live through **Jan 1, 2027 PT**, covering the full sprint and Dec 21 to Dec 23 judging). Include a one-tap `sms:+1...?&body=START` button on your companion page so testers text first (avoids Error 2008) and wire hashed user telemetry from `/ms/build` -> **Connect your app**.
+3. **Past sandbox limits:** graduate to a paid Linq plan that keeps your exact same phone number.
 
-For submission on **Sun 20 Dec**, include a **60-second video recorded on a real iPhone** showing the live iMessage conversation (covers Dec 21 to Dec 23 judging if the 7-day Sandbox expires). Help: `#help-linq` at [merryshipmas.com/chat](https://merryshipmas.com/chat).
+For submission before **Sat 19 Dec 23:59 PT (Sun 20 Dec 07:59 UTC)**, the Linq prize requires a **working iMessage integration** and an open public companion page. A **demo video (up to 60 seconds) is optional** (no real iPhone recording required, since the extended Sandbox stays live through judging). Help: `#help-linq` at [merryshipmas.com/chat](https://merryshipmas.com/chat).
 
 ---
 
