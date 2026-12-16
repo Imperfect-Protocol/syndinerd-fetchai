@@ -412,9 +412,9 @@ def create_uagent():
         # 2. Inspect session lifecycle frames and extract user text
         for item in msg.content:
             if isinstance(item, StartSessionContent):
-                ctx.logger.info("Chat session started (msg_id=%s)", msg.msg_id)
+                ctx.logger.info(f"Chat session started (msg_id={msg.msg_id})")
             elif isinstance(item, EndSessionContent):
-                ctx.logger.info("Chat session ended (msg_id=%s)", msg.msg_id)
+                ctx.logger.info(f"Chat session ended (msg_id={msg.msg_id})")
 
         user_text = extract_user_text(msg.content)
         if not user_text:
@@ -422,7 +422,7 @@ def create_uagent():
 
         # 3. Non-blocking Merry Shipmas usage ping (only for real user text messages)
         track_shipmas_user(sender)
-        ctx.logger.info("Handling inbound text (%d chars)", len(user_text))
+        ctx.logger.info(f"Handling inbound text ({len(user_text)} chars)")
 
         # 4. Run specialist workflow under the hard <15s SLA guard
         reply_text = await handle_user_query(
@@ -442,7 +442,7 @@ def create_uagent():
 
     @chat_proto.on_message(ChatAcknowledgement)
     async def on_ack(ctx: Context, sender: str, msg: ChatAcknowledgement):
-        ctx.logger.debug("Ack for %s", msg.acknowledged_msg_id)
+        ctx.logger.debug(f"Ack for {msg.acknowledged_msg_id}")
 
     agent.include(chat_proto, publish_manifest=True)
     return agent

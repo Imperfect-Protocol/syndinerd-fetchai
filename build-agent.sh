@@ -37,14 +37,20 @@ for line in open(path):
 open(path, "w").write("\n".join(out) + "\n")
 EOF
 
-# Minimal avctl agent config (empty address = deploy as a new hosted agent)
+# Minimal avctl agent config (empty address = deploy as a new hosted agent);
+# once a deploy assigns the real address, keep that config in ~/.syndinerd/
+# so rebuilds keep updating the same agent.
 mkdir -p dist/.avctl
-cat > dist/.avctl/config.toml <<'EOF'
+if [ -f "$HOME/.syndinerd/config.toml" ]; then
+  cp "$HOME/.syndinerd/config.toml" dist/.avctl/config.toml
+else
+  cat > dist/.avctl/config.toml <<'EOF'
 [agent]
   address = ""
   readme_path = "README.md"
   description = "SyndiNERD Artificial God agent for Merry Shipmas"
 EOF
+fi
 
 echo "dist/ contents:"
 ls -la dist

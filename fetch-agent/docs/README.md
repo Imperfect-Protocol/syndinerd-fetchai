@@ -20,7 +20,7 @@ what gets built, and watch a real deterministic economy answer back.
 
 ### 1. UX — the world you can see
 
-**https://syndinerd.imperfectprotocol.ie**
+**[syndinerd.imperfectprotocol.ie](https://syndinerd.imperfectprotocol.ie?code=0x33fe36d7f99bfcac)**
 
 A fullscreen WebGPU isometric city. Procedural terrain, a 48×48 claim grid,
 multi-tile buildings with rotations, roads that find their own way, boats on the
@@ -29,8 +29,6 @@ town's identity and its ownership proof. You chat with the Artificial God right 
 the app, and every accepted command changes the world in front of you.
 
 ### 2. Backend — the God's brain on Convex
-
-**https://ceaseless-caterpillar-556.eu-west-1.convex.site**
 
 A multi-tenant authoritative backend. The entire economy — the deterministic
 `god.ts` engine — runs inside Convex mutations: day advance, credits, food,
