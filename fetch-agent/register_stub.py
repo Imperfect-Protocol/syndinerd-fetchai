@@ -28,6 +28,11 @@ def get_agent_address() -> str:
     try:
         from uagents import Agent
 
+        # Python 3.12+ removed implicit event loop creation; create one explicitly
+        # so uagents' Agent.__init__ can find a loop in this thread.
+        import asyncio
+
+        asyncio.set_event_loop(asyncio.new_event_loop())
         agent = Agent(name=name, seed=seed)
         return str(agent.address)
     except ImportError:

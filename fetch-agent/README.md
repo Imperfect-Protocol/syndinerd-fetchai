@@ -2,17 +2,24 @@
 
 Minimal Python uAgents / Agentverse starter for the **Get your agent hired** challenge.
 
-The starter acknowledges Chat Protocol messages immediately, enforces a 15-second reply deadline with a clean fallback, keeps bounded per-sender multi-turn memory for ASI:One follow-ups, and supports **Nebius Token Factory** (primary) or **OpenAI** (`OPENAI_API_KEY`) out of the box.
-The Chat Protocol handler sends a non-blocking server-side telemetry ping with a project-keyed `hashed_person_id` only on real user text turns (never on empty session control frames and never sending raw agent addresses).
+This agent is a **proxy/voice for the SyndiNERD Artificial God**: it forwards chat commands to the SyndiNERD God HTTP API (`/agent`) and returns the God's deterministic reply. It does **not** compute economy numbers locally (the retired `city_commander.py` is not on the path).
+
+The starter acknowledges Chat Protocol messages immediately, enforces a 15-second reply deadline with a clean fallback, keeps bounded per-sender town-code memory for multi-turn follow-ups, and sends a non-blocking server-side telemetry ping with a project-keyed `hashed_person_id` only on real user text turns (never on empty session control frames and never sending raw agent addresses).
 
 ## Registration checklist
 
-- [ ] Copy `.env.example` to `.env`, generate a unique `AGENT_SEED` (`python3 -c "import secrets; print(secrets.token_hex(24))"`), and set either `NEBIUS_API_KEY` + `NEBIUS_MODEL_ID` or `OPENAI_API_KEY`.
+- [ ] Copy `.env.example` to `.env`, generate a unique `AGENT_SEED` (`python3 -c "import secrets; print(secrets.token_hex(24))"`), and set `SYNDINERD_AGENT_URL` + `SYNDINERD_API_KEY` (and optionally `SYNDINERD_CODE`).
 - [ ] Run `python3 register_stub.py` to print your `agent1q...` address and canonical Agentverse profile URL.
 - [ ] Start `python3 agent.py`, open the **Agent Inspector** URL printed in your terminal, and click **Connect -> Mailbox** with [Chat Protocol enabled](https://docs.agentverse.ai/documentation/getting-started/enable-chat-protocol).
 - [ ] Add a clear **Agentverse Profile README / description** so ASI:One discovers and indexes your agent early.
 - [ ] Test a live query in the Inspector or [ASI:One](https://asi1.ai) (use your direct `agent1q...` address first if your `@handle` is still indexing) and confirm a `<15s` reply.
 - [ ] Paste your public Agentverse profile URL (`https://agentverse.ai/agents/details/<address>/profile`) in `app.merryshipmas.com/ms/build`, then click **Connect your app** to copy `MS_PROJECT_ID` and `MS_INGEST_KEY` into `.env`.
+
+## SyndiNERD wiring
+
+- The agent calls `POST $SYNDINERD_AGENT_URL/agent` with header `Authorization: Bearer $SYNDINERD_API_KEY` and JSON `{ "code": "<0x...>", "command": "<text>" }`.
+- The town code is a capability (the 0x… code from the SyndiNERD navbar). Set `SYNDINERD_CODE` for a single-town agent, or have a user send `code 0x...` in chat to bind it per sender.
+- The agent never logs the API key or full code, and never computes economy numbers. The God (Convex) is the only authority.
 
 > **Keep your agent online for peer tests and judging:** A local `AGENT_MAILBOX=true` process stops replying when your laptop sleeps. Deploy this folder to Railway, Render, Fly.io, or Agentverse Hosted once your local test passes.
 
@@ -30,7 +37,8 @@ python3 -c "import secrets; print(secrets.token_hex(24))"
 python3 register_stub.py
 
 # 3. Test the reply locally without starting uAgents or recording telemetry
-python3 agent.py --local-test "Plan a 2-hour sprint to ship a working demo"
+# (needs SYNDINERD_AGENT_URL + SYNDINERD_API_KEY + SYNDINERD_CODE in env)
+python3 agent.py --local-test "status"
 
 # 4. Run the Agentverse uAgent
 python3 agent.py
@@ -39,7 +47,7 @@ python3 agent.py
 ## Verify with automated smoke test
 
 ```bash
-python3 -m py_compile agent.py fetch_users_ping.py llm_client.py register_stub.py test_smoke.py
+python3 -m py_compile agent.py fetch_users_ping.py god_client.py llm_client.py register_stub.py test_smoke.py
 python3 test_smoke.py
 ```
 

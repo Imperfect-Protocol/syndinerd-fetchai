@@ -1,0 +1,9 @@
+[project]
+name = "shipmas-specialist"
+version = "0.1.0"
+description = "SyndiNERD Artificial God agent for Merry Shipmas (fetch-hired)"
+readme = "README.md"
+requires-python = ">=3.10,<3.13"
+dependencies = [
+    "uagents>=0.25.5",
+]

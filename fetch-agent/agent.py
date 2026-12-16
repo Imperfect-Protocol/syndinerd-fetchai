@@ -6,8 +6,8 @@ Features:
 - Non-blocking Merry Shipmas telemetry via fetch_users_ping.track_shipmas_user(sender)
   (only on non-empty user text messages, never on empty session control frames)
 - Hard 15-second SLA guard (asyncio.wait_for) with clean structured fallback
-- Bounded in-memory multi-turn conversation history per sender
-- Structured ASI:One response helper showing live model + latency proof
+- Bounded in-memory per-sender town-code memory (no economy state)
+- Proxies commands to the SyndiNERD God HTTP API (deterministic economy lives server-side)
 """
 
 from __future__ import annotations
@@ -16,6 +16,9 @@ import argparse
 import asyncio
 import logging
 import os
+import re
+import sys
+import threading
 import time
 from collections import OrderedDict
 from datetime import datetime, timezone
@@ -30,10 +33,18 @@ except ImportError:
     pass
 
 from fetch_users_ping import track_shipmas_user
+from god_client import GodClient
 from llm_client import complete_sync, resolve_llm_config
 
 logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(name)s: %(message)s")
 LOGGER = logging.getLogger("shipmas.fetch_agent")
+
+GOD = GodClient()
+_CODE_RE = re.compile(r"\b(0x[0-9a-fA-F]{8,64})\b")
+_CODE_ONLY_RE = re.compile(r"^\s*(?:use\s+)?code\s*:?\s*(0x[0-9a-fA-F]{8,64})\s*$", re.IGNORECASE)
+_HEX_ONLY_RE = re.compile(r"^\s*(0x[0-9a-fA-F]{8,64})\s*$")
+_SENDER_CODES: dict[str, str] = {}
+
 
 _PLACEHOLDER_SEEDS = {
     "",
@@ -104,6 +115,18 @@ def _append_history(sender: str, user_text: str, reply_text: str) -> None:
 
 def reset_history() -> None:
     _CONVERSATION_HISTORY.clear()
+    _SENDER_CODES.clear()
+
+
+def reset_state() -> None:
+    """Test helper: clear conversation memory and sender-code bindings."""
+    reset_history()
+    _SENDER_CODES.clear()
+
+
+def reset_state() -> None:
+    """Test helper: clear conversation memory and sender-code bindings."""
+    reset_history()
 
 
 def extract_user_text(content_items: Sequence[object]) -> str:
@@ -142,16 +165,128 @@ def format_structured_reply(
     return "\n".join(lines)
 
 
+def remember_sender_code(sender: str, code: str) -> str:
+    clean = (code or "").strip().lower()
+    if sender and clean:
+        _SENDER_CODES[sender] = clean
+    return clean
+
+
+def resolve_code(sender: str, user_text: str) -> str | None:
+    text = (user_text or "").strip()
+    code_match = _CODE_ONLY_RE.match(text) or _HEX_ONLY_RE.match(text) or _CODE_RE.search(text)
+    if code_match:
+        return remember_sender_code(sender, code_match.group(1))
+    remembered = _SENDER_CODES.get(sender, "").strip().lower()
+    if remembered:
+        return remembered
+    default_code = GOD.default_code
+    return default_code or None
+
+
+def _is_code_only_message(user_text: str) -> bool:
+    text = (user_text or "").strip()
+    return bool(_CODE_ONLY_RE.match(text) or _HEX_ONLY_RE.match(text))
+
+
+def _ask_for_code() -> dict[str, Any]:
+    return {
+        "text": (
+            "Tell me your SyndiNERD town code (the 0x… value from the game navbar) "
+            "and I'll command your town. Example: `code 0x9818a6b713b10b09`"
+        ),
+        "actions": ["Paste your town code (0x...).", "Then ask for `status` or tell me what to build."],
+        "model": "syndinerd-god",
+        "status": "needs_code",
+    }
+
+
+def _god_error_result(err: str) -> dict[str, Any]:
+    if err == "unauthorized":
+        return {
+            "text": "I can't reach the God (server key not accepted). Check SYNDINERD_API_KEY on the agent and server.",
+            "actions": ["Verify SYNDINERD_API_KEY is set correctly.", "Retry `status` once the key is fixed."],
+            "model": "syndinerd-god",
+            "status": "unauthorized",
+        }
+    if err == "unknown code" or err == "unknown_code":
+        return {
+            "text": "That code doesn't match a town. Check the 0x… code in the SyndiNERD navbar.",
+            "actions": ["Paste the correct town code (0x...).", "Open your town and copy the code from the navbar."],
+            "model": "syndinerd-god",
+            "status": "unknown_code",
+        }
+    if err.startswith("http_") or err == "bad_request":
+        return {
+            "text": "The God server didn't answer that request cleanly. Try again in a moment.",
+            "actions": ["Retry `status`.", "Send the command again with a concrete request."],
+            "model": "syndinerd-god",
+            "status": "god_error",
+        }
+    return {
+        "text": "The God server didn't answer. Try again in a moment.",
+        "actions": ["Retry `status`.", "Check SYNDINERD_AGENT_URL is reachable."],
+        "model": "syndinerd-god",
+        "status": "god_error",
+    }
+
+
+def run_god_task(user_text: str, *, sender: str) -> dict[str, Any]:
+    """Proxy a command to the SyndiNERD God. Economy is deterministic server-side."""
+    if not GOD.configured:
+        return {
+            "text": "SyndiNERD God is not configured. Set SYNDINERD_AGENT_URL and SYNDINERD_API_KEY (and optionally SYNDINERD_CODE).",
+            "actions": ["Set SYNDINERD_AGENT_URL + SYNDINERD_API_KEY in .env.", "Then send your town code and a command like `status`."],
+            "model": "syndinerd-god",
+            "status": "not_configured",
+        }
+
+    code = resolve_code(sender, user_text)
+    if not code:
+        return _ask_for_code()
+
+    command_text = "status" if _is_code_only_message(user_text) else (user_text or "").strip()
+    try:
+        res = GOD.command(code, command_text)
+    except Exception as exc:
+        LOGGER.warning("God request failed: %s", type(exc).__name__)
+        return {
+            "text": "The God server didn't answer. Try again in a moment.",
+            "actions": ["Retry `status`.", "Check SYNDINERD_AGENT_URL is reachable."],
+            "model": "syndinerd-god",
+            "status": "god_unreachable",
+        }
+
+    if isinstance(res, dict) and res.get("error"):
+        return _god_error_result(str(res.get("error")))
+
+    reply = str((res or {}).get("reply") or "").strip() if isinstance(res, dict) else ""
+    if _is_code_only_message(user_text):
+        prefix = "Code linked. "
+        reply = prefix + reply if reply else prefix + "Ask for `status` or tell me what to build."
+    if not reply:
+        reply = "The God was silent. Try `status`."
+
+    return {
+        "text": reply,
+        "actions": ["Ask for `status`.", "Tell me what to build next."],
+        "model": "syndinerd-god",
+        "status": "completed",
+    }
+
+
 async def run_specialist_task(
     user_text: str,
     *,
     history: list[dict[str, str]] | None = None,
+    sender: str = "local-tester",
 ) -> dict:
     """
-    Replace or extend this function with your real tool call, external API call,
-    or stateful workflow. Keep total runtime well under 15 seconds.
+    Proxy the request to the SyndiNERD God. Kept async with the same name/signature
+    shape so the handler stays simple; history is intentionally not sent (God is stateless
+    per command and the code selects the town).
     """
-    return await asyncio.to_thread(complete_sync, user_text, history=history)
+    return await asyncio.to_thread(run_god_task, user_text, sender=sender)
 
 
 async def handle_user_query(
@@ -180,21 +315,22 @@ async def handle_user_query(
             result = await asyncio.wait_for(worker(clean_text), timeout=deadline)
         else:
             result = await asyncio.wait_for(
-                run_specialist_task(clean_text, history=history),
+                run_specialist_task(clean_text, history=history, sender=sender),
                 timeout=deadline,
             )
         reply_summary = str(result.get("text", "")).strip()
+        status = str(result.get("status", "completed"))
+        title = "SyndiNERD God" if status == "completed" else "SyndiNERD Agent"
+        actions = result.get("actions") or ["Ask for `status`.", "Tell me what to build next."]
+        model = str(result.get("model", cfg["model_id"] or "syndinerd-god"))
         _append_history(sender, clean_text, reply_summary)
         return format_structured_reply(
-            title="Specialist Result",
+            title=title,
             summary=reply_summary,
-            actions=[
-                "Reply with a specific constraint to refine this result.",
-                "Ask me to run the next step in your workflow.",
-            ],
-            model=str(result.get("model", cfg["model_id"] or "unconfigured")),
+            actions=[str(a) for a in actions],
+            model=model,
             latency_ms=int(result.get("latency_ms", 0)),
-            status="completed",
+            status=status,
         )
     except asyncio.TimeoutError:
         elapsed_ms = int((time.perf_counter() - started) * 1000)
@@ -202,14 +338,14 @@ async def handle_user_query(
         return format_structured_reply(
             title="Fast Fallback (SLA Guard Triggered)",
             summary=(
-                "The upstream tool exceeded the agent's reply deadline, "
+                "The God request exceeded the agent's reply deadline, "
                 "so I returned early instead of hanging."
             ),
             actions=[
-                "Retry with a narrower request or fewer items.",
-                "Send 'status' to verify the agent is healthy.",
+                "Retry with `status`.",
+                "Send a single build/advance command.",
             ],
-            model=cfg["model_id"] or "timeout-guard",
+            model="syndinerd-god",
             latency_ms=elapsed_ms,
             status="fallback_timeout",
         )
@@ -219,8 +355,8 @@ async def handle_user_query(
         return format_structured_reply(
             title="Temporary Tool Error",
             summary=f"Could not complete that request right now ({type(exc).__name__}).",
-            actions=["Try again in a few seconds with a concrete input."],
-            model=cfg["model_id"] or "error-guard",
+            actions=["Try again in a few seconds with a concrete command like `status`."],
+            model="syndinerd-god",
             latency_ms=elapsed_ms,
             status="fallback_error",
         )
@@ -239,18 +375,26 @@ def create_uagent():
     )
 
     seed = os.getenv("AGENT_SEED", "").strip()
-    if is_placeholder_seed(seed) and os.getenv("ALLOW_DEV_SEED", "").lower() != "true":
-        raise ValueError(
-            "Set a unique AGENT_SEED in .env so your agent does not collide on Agentverse. "
-            'Generate one with: python3 -c "import secrets; print(secrets.token_hex(24))"'
-        )
 
-    agent = Agent(
-        name=os.getenv("AGENT_NAME", "shipmas-specialist"),
-        seed=seed or "shipmas-dev-seed-change-me",
-        port=_int_env("AGENT_PORT", 8001),
-        mailbox=os.getenv("AGENT_MAILBOX", "true").lower() == "true",
-    )
+    # Python 3.12+ removed implicit event loop creation; create one explicitly
+    # so uagents' Agent.__init__ can find a loop in this thread.
+    if sys.version_info >= (3, 12) and threading.current_thread() is threading.main_thread():
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            asyncio.set_event_loop(asyncio.new_event_loop())
+
+    if seed:
+        # Local run: derive a stable identity from AGENT_SEED.
+        agent = Agent(
+            name=os.getenv("AGENT_NAME", "shipmas-specialist"),
+            seed=seed,
+            port=_int_env("AGENT_PORT", 8001),
+            mailbox=os.getenv("AGENT_MAILBOX", "true").lower() == "true",
+        )
+    else:
+        # Hosted on Agentverse: the platform manages identity/mailbox, no seed.
+        agent = Agent(name=os.getenv("AGENT_NAME", "shipmas-specialist"))
 
     chat_proto = Protocol(spec=chat_protocol_spec)
 
@@ -319,11 +463,18 @@ def main() -> None:
         print(output)
         return
 
-    agent = create_uagent()
     print(f"Starting Fetch.ai agent: {agent.name}")
     print(f"Agentverse address: {agent.address}")
     print(f"Agentverse profile: https://agentverse.ai/agents/details/{agent.address}/profile")
     agent.run()
+
+
+# Module-level agent instance: Agentverse hosted runners detect this variable.
+agent = create_uagent()
+
+
+if __name__ == "__main__":
+    main()
 
 
 if __name__ == "__main__":

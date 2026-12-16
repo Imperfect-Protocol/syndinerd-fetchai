@@ -1,4 +1,4 @@
-"""Automated unit + HTTP smoke tests for fetch-agent/."""
+"""Automated smoke tests for the SyndiNERD Fetch.ai agent proxy."""
 
 from __future__ import annotations
 
@@ -21,19 +21,36 @@ import fetch_users_ping
 class _MockServer:
     def __init__(self) -> None:
         self.ingest_calls: list[dict] = []
-        self.llm_calls: list[dict] = []
+        self.god_calls: list[dict] = []
+        self.god_response: dict = {
+            "ok": True,
+            "reply": "Day 3. Treasury: 10443 credits. Population 4. Fish 0.",
+            "effects": {},
+        }
         parent = self
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args) -> None:
                 return
 
-            def do_POST(self) -> None:
+            def _read_json(self) -> dict:
                 length = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(length).decode("utf-8")
-                body = json.loads(raw or "{}")
+                return json.loads(raw or "{}")
+
+            def _send_json(self, status: int, payload: dict) -> None:
+                data = json.dumps(payload).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_POST(self) -> None:
+                body = self._read_json()
 
                 if self.path == "/api/v1/public/users":
+                    raw = json.dumps(body)
                     parent.ingest_calls.append(
                         {
                             "ingest_key": self.headers.get("X-MS-Ingest-Key"),
@@ -41,37 +58,30 @@ class _MockServer:
                             "raw": raw,
                         }
                     )
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.end_headers()
-                    self.wfile.write(b'{"ok": true}')
+                    self._send_json(200, {"ok": True})
                     return
 
-                if self.path == "/v1/chat/completions":
-                    parent.llm_calls.append(
+                if self.path == "/agent":
+                    parent.god_calls.append(
                         {
+                            "path": self.path,
                             "auth": self.headers.get("Authorization"),
                             "body": body,
                         }
                     )
-                    reply = {
-                        "model": body.get("model"),
-                        "choices": [
-                            {
-                                "message": {
-                                    "content": "Found 2 direct flights and prepared booking options."
-                                }
-                            }
-                        ],
-                    }
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.end_headers()
-                    self.wfile.write(json.dumps(reply).encode("utf-8"))
+                    resp = parent.god_response
+                    status = 401 if resp.get("error") == "unauthorized" else 404 if resp.get("error") in ("unknown code", "unknown_code") else 200
+                    self._send_json(status, resp)
                     return
 
-                self.send_response(404)
-                self.end_headers()
+                self._send_json(404, {"error": "not_found"})
+
+            def do_GET(self) -> None:
+                if self.path.startswith("/agent/state") or self.path.startswith("/agent/identity"):
+                    parent.god_calls.append({"path": self.path, "auth": self.headers.get("Authorization")})
+                    self._send_json(200, {"ok": True, "city": {"state": {"day": 3, "credits": 10443}}})
+                    return
+                self._send_json(404, {"error": "not_found"})
 
         self._server = HTTPServer(("127.0.0.1", 0), Handler)
         self.base_url = f"http://127.0.0.1:{self._server.server_address[1]}"
@@ -85,36 +95,45 @@ class _MockServer:
 
 class FetchAgentSmokeTests(unittest.TestCase):
     def setUp(self) -> None:
-        agent.reset_history()
+        agent.reset_state()
         self.mock = _MockServer()
         self._orig_env = dict(os.environ)
-        os.environ["NEBIUS_API_KEY"] = "test-nebius-key"
-        os.environ["NEBIUS_BASE_URL"] = f"{self.mock.base_url}/v1"
-        os.environ["NEBIUS_MODEL_ID"] = "meta-llama/Meta-Llama-3.1-8B-Instruct"
-
+        os.environ["SYNDINERD_AGENT_URL"] = self.mock.base_url
+        os.environ["SYNDINERD_API_KEY"] = "test-god-key"
+        os.environ["SYNDINERD_CODE"] = "0xabc123def456"
         os.environ["MS_USERS_ENDPOINT"] = f"{self.mock.base_url}/api/v1/public/users"
         os.environ["MS_PROJECT_ID"] = "proj_fetch_smoke"
         os.environ["MS_INGEST_KEY"] = "test-ingest-key"
+        # ensure no real LLM is required
+        os.environ.pop("NEBIUS_API_KEY", None)
+        os.environ.pop("OPENAI_API_KEY", None)
+        # GOD is instantiated at import time; refresh to pick up test env.
+        agent.GOD = agent.GodClient()
 
     def tearDown(self) -> None:
         self.mock.close()
         os.environ.clear()
         os.environ.update(self._orig_env)
 
-    def test_end_to_end_query_and_telemetry(self) -> None:
+    def test_end_to_end_query_proxies_to_god_and_pings(self) -> None:
         sender = "agent1qtestuser0001"
-        # asyncio.run waits for the telemetry executor during shutdown.
         reply = asyncio.run(
             agent.handle_user_query(
-                "Find direct flights from SFO to LHR tomorrow",
+                "status",
                 sender=sender,
                 sla_seconds=5.0,
             )
         )
-        self.assertIn("### Specialist Result", reply)
-        self.assertIn("Found 2 direct flights", reply)
-        self.assertIn("meta-llama/Meta-Llama-3.1-8B-Instruct", reply)
+        self.assertIn("### SyndiNERD God", reply)
+        self.assertIn("Treasury: 10443 credits", reply)
         self.assertIn("status: completed", reply)
+        self.assertIn("syndinerd-god", reply)
+
+        self.assertEqual(len(self.mock.god_calls), 1)
+        call = self.mock.god_calls[0]
+        self.assertEqual(call["path"], "/agent")
+        self.assertEqual(call["auth"], "Bearer test-god-key")
+        self.assertEqual(call["body"], {"code": "0xabc123def456", "command": "status"})
 
         self.assertEqual(len(self.mock.ingest_calls), 1)
         ping = self.mock.ingest_calls[0]
@@ -128,46 +147,47 @@ class FetchAgentSmokeTests(unittest.TestCase):
                 "hashed_person_id": "u_a0eb0eec4d4e80f19fc410b5",
             },
         )
-        self.assertEqual(len(self.mock.llm_calls), 1)
-        self.assertEqual(
-            self.mock.llm_calls[0]["body"]["model"],
-            "meta-llama/Meta-Llama-3.1-8B-Instruct",
-        )
 
-        # Follow-up turn from same sender should include prior context.
-        asyncio.run(
+    def test_code_only_message_binds_and_fetches_status(self) -> None:
+        os.environ.pop("SYNDINERD_CODE", None)
+        reply = asyncio.run(
             agent.handle_user_query(
-                "Make it 2 bullets",
-                sender=sender,
+                "code 0xabc123def456",
+                sender="agent1qbind",
                 sla_seconds=5.0,
                 track_usage=False,
             )
         )
-        self.assertEqual(len(self.mock.llm_calls), 2)
-        second_messages = self.mock.llm_calls[1]["body"]["messages"]
-        self.assertGreaterEqual(len(second_messages), 4)
-        self.assertEqual(second_messages[1]["role"], "user")
-        self.assertEqual(second_messages[2]["role"], "assistant")
+        self.assertIn("Code linked", reply)
+        self.assertEqual(len(self.mock.god_calls), 1)
+        self.assertEqual(self.mock.god_calls[0]["body"]["command"], "status")
 
-    def test_openai_fallback_when_nebius_unset_or_placeholder(self) -> None:
-        os.environ["NEBIUS_API_KEY"] = "your-nebius-api-key"
-        os.environ["NEBIUS_MODEL_ID"] = "your-active-nebius-model-id"
-        os.environ["OPENAI_API_KEY"] = "test-openai-key"
-        os.environ["OPENAI_BASE_URL"] = f"{self.mock.base_url}/v1"
-        os.environ["OPENAI_MODEL"] = "gpt-4o-mini"
-        os.environ["AGENT_SLA_SECONDS"] = ""  # blank env must not crash
+        # follow-up uses remembered code
+        asyncio.run(agent.handle_user_query("advance day", sender="agent1qbind", sla_seconds=5.0, track_usage=False))
+        self.assertEqual(len(self.mock.god_calls), 2)
+        self.assertEqual(self.mock.god_calls[1]["body"]["code"], "0xabc123def456")
+        self.assertEqual(self.mock.god_calls[1]["body"]["command"], "advance day")
 
-        reply = asyncio.run(
-            agent.handle_user_query(
-                "Draft a 3-step checklist",
-                sender="agent1qopenaiuser",
-                track_usage=False,
-            )
-        )
-        self.assertIn("status: completed", reply)
-        self.assertIn("gpt-4o-mini", reply)
-        self.assertEqual(self.mock.llm_calls[0]["auth"], "Bearer test-openai-key")
-        self.assertEqual(self.mock.llm_calls[0]["body"]["model"], "gpt-4o-mini")
+    def test_missing_code_asks_user(self) -> None:
+        os.environ.pop("SYNDINERD_CODE", None)
+        agent.GOD = agent.GodClient()  # refresh default_code from env
+        reply = asyncio.run(agent.handle_user_query("build a market", sender="agent1qnocode", track_usage=False))
+        self.assertIn("town code", reply.lower())
+        self.assertIn("status: needs_code", reply)
+        self.assertEqual(self.mock.god_calls, [])
+
+    def test_unauthorized_is_reported_cleanly(self) -> None:
+        self.mock.god_response = {"error": "unauthorized"}
+        reply = asyncio.run(agent.handle_user_query("status", sender="agent1qauth", track_usage=False))
+        self.assertIn("not accepted", reply.lower())
+        self.assertIn("status: unauthorized", reply)
+        self.assertNotIn("test-god-key", reply)
+
+    def test_unknown_code_is_reported_cleanly(self) -> None:
+        self.mock.god_response = {"error": "unknown code"}
+        reply = asyncio.run(agent.handle_user_query("status", sender="agent1qbadcode", track_usage=False))
+        self.assertIn("doesn't match a town", reply.lower())
+        self.assertIn("status: unknown_code", reply)
 
     def test_session_control_frames_extract_empty_text_and_skip_telemetry(self) -> None:
         frames = [
@@ -179,6 +199,7 @@ class FetchAgentSmokeTests(unittest.TestCase):
         reply = asyncio.run(agent.handle_user_query("   ", sender="agent1qempty", track_usage=True))
         self.assertEqual(reply, "")
         self.assertEqual(self.mock.ingest_calls, [])
+        self.assertEqual(self.mock.god_calls, [])
 
     def test_placeholder_seed_detection(self) -> None:
         self.assertTrue(agent.is_placeholder_seed(""))
@@ -213,14 +234,23 @@ class FetchAgentSmokeTests(unittest.TestCase):
     def test_local_test_cli_does_not_track(self) -> None:
         output = io.StringIO()
         with (
-            patch("sys.argv", ["agent.py", "--local-test", "Find direct flights"]),
+            patch("sys.argv", ["agent.py", "--local-test", "status"]),
             redirect_stdout(output),
         ):
             agent.main()
         self.assertIn("status: completed", output.getvalue())
-        self.assertEqual(len(self.mock.llm_calls), 1)
         self.assertEqual(self.mock.ingest_calls, [])
+        self.assertEqual(len(self.mock.god_calls), 1)
+
+    def test_not_configured_returns_clear_message(self) -> None:
+        os.environ.pop("SYNDINERD_AGENT_URL", None)
+        os.environ.pop("SYNDINERD_API_KEY", None)
+        agent.GOD = agent.GodClient()  # refresh config from env
+        reply = asyncio.run(agent.handle_user_query("status", sender="agent1qcfg", track_usage=False))
+        self.assertIn("not configured", reply.lower())
+        self.assertIn("status: not_configured", reply)
+        self.assertEqual(self.mock.god_calls, [])
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    unittest.main()
