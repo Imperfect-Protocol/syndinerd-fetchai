@@ -1,6 +1,7 @@
 """Tests for the batch town simulator (pure simulation, no I/O)."""
 
 import unittest
+import unittest.mock
 
 import simulator
 from simulator import make_plan
@@ -37,8 +38,8 @@ class SimulatorTests(unittest.TestCase):
         self.assertEqual(commands[0], "build town hall")
         self.assertIn("not founded", " ".join(result["warnings"]))
 
-    def test_prereq_blocks_until_complete_then_day_advances(self) -> None:
-        # fresh hall takes 7 days; dock waits for it -> next days in between
+    def test_started_prereq_enables_dependents_immediately(self) -> None:
+        # a STARTED (not completed) hall already allows the dock: same day
         result = make_plan(
             {"t": "seq", "kids": [
                 {"t": "build", "kind": "town_hall", "count": 1},
@@ -46,11 +47,32 @@ class SimulatorTests(unittest.TestCase):
             ]},
             state(credits=10_000, founded=False, buildings=[]), "0xtest")
         commands = [c["command"] for c in result["commands"]]
-        self.assertEqual(commands[0], "build town hall")
-        self.assertIn("next day", commands)
-        dock_index = commands.index("build dock")
-        # dock only after the hall completed (7 build days)
-        self.assertGreaterEqual(result["commands"][dock_index]["day"], result["commands"][0]["day"] + 7)
+        self.assertEqual(commands, ["build town hall", "build dock"])
+        self.assertEqual(result["commands"][1]["day"], 0)
+
+    def test_enables_after_delays_dependents(self) -> None:
+        # optional delay: dependents unlock N days after the prereq STARTS
+        hall_asset = dict(simulator.ASSETS["town_hall"])
+        hall_asset["enables_after"] = 3
+        with unittest.mock.patch.dict(simulator.ASSETS, {"town_hall": hall_asset}):
+            result = make_plan(
+                {"t": "seq", "kids": [
+                    {"t": "build", "kind": "town_hall", "count": 1},
+                    {"t": "build", "kind": "dock", "count": 1},
+                ]},
+                state(credits=10_000, founded=False, buildings=[]), "0xtest")
+        commands = [c["command"] for c in result["commands"]]
+        self.assertEqual(commands, ["build town hall", "next day", "next day", "next day", "build dock"])
+        self.assertEqual(result["commands"][-1]["day"], 3)
+
+    def test_in_progress_prereq_enables_dependents(self) -> None:
+        # a dock still under construction in the real town already allows boats
+        result = make_plan(
+            {"t": "build", "kind": "fishboat", "count": 1},
+            state(buildings=[hall(), {"kind": "dock", "complete": False, "progress": 0.0}]),
+            "0xtest")
+        self.assertEqual([c["command"] for c in result["commands"]], ["build boat"])
+        self.assertEqual(result["commands"][0]["day"], 0)
 
     def test_and_uses_rules_priority_not_prompt_order(self) -> None:
         # prompt order: market before dock — rules priority builds dock first

@@ -11,6 +11,24 @@ state and a coin toss. The loop, credit gate and stall detection are
 unchanged. Counts/ranges: build the minimum, extend toward the maximum
 with leftover credits. Old RDF/N3 ontology approach was removed.*
 
+Note: in the LIVE planner (`planner.py`) there is no static ranking list —
+PRIORITY IS BUILDABILITY. An `and` group builds the first branch that can
+be built right now (plan order breaks ties); the offline batch walk in
+`simulator.py` still uses the income-first heuristic for previews.*
+
+*Second design note, same day — the LIVE LOOP does not simulate at all.
+`planner.py` decides each step purely from the state the God reports right
+now (placed buildings, what is under construction, real credits, real day)
+and reacts; there is no forward thinking and no estimated income. Prereq
+gates open when a building STARTS (`enables_after` days after start,
+default 0); completion matters only for people (hall, houses) and profit
+(dock, yard, market, boats). "next day" is sent to the real God, and the
+planner stalls only on what it OBSERVES: no leaf can start with nothing
+under construction, or credits staying flat across four real day advances
+while a build waits for funding. The batch walk in `simulator.py`
+(Simulation ledger, PlanWalker, make_plan) is an offline preview tool
+only — the live path imports the rules DATA from it, never the simulation.*
+
 *Design note — no code yet. Owner: OpenCode's Big Pickle. Companion doc:
 [LLM_REVOICING.md](./LLM_REVOICING.md) produces this planner's input.*
 

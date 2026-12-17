@@ -38,6 +38,7 @@ from god_client import GodClient
 from llm_client import complete_sync, resolve_llm_config
 from normalise import normalise_letter, parse_plan_expression, render_plan
 from pairing import PAIRINGS, Binding
+from town_loop import run_plan
 
 logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(name)s: %(message)s")
 LOGGER = logging.getLogger("shipmas.fetch_agent")
@@ -369,6 +370,75 @@ def _ask_for_code() -> dict[str, Any]:
     }
 
 
+def _compress_commands(commands: list[str]) -> list[str]:
+    """Collapse runs of identical commands: next day ×15."""
+    runs: list[list[Any]] = []  # [command, count]
+    for command in commands:
+        if runs and runs[-1][0] == command:
+            runs[-1][1] += 1
+        else:
+            runs.append([command, 1])
+    return [command if count == 1 else f"{command} ×{count}" for command, count in runs]
+
+
+# Truncated plans per sender, for the `continue` resume. The planner is
+# memoryless, so only the wish tree is needed; state carries the progress.
+_pending_plans: dict[str, dict[str, Any]] = {}
+_MAX_PENDING_PLANS = 50
+
+_RESUME_WORDS = ("continue", "go on", "keep going", "go ahead")
+
+
+def _remember_pending_plan(sender: str, tree: dict[str, Any], canonical_plan: str = "") -> None:
+    if len(_pending_plans) >= _MAX_PENDING_PLANS:
+        _pending_plans.pop(next(iter(_pending_plans)))
+    _pending_plans[sender] = {"tree": tree, "plan": canonical_plan}
+
+
+def _run_town_plan(code: str, tree: dict[str, Any], sender: str,
+                   canonical_plan: str = "", log: Any | None = None) -> dict[str, Any]:
+    """Run the live build loop and shape the player's reply."""
+    emit = log.info if log is not None else (lambda message: LOGGER.debug(message))
+    loop = run_plan(GOD, code, tree, log=log)
+    emit(json.dumps({"event": "plan_result", "status": loop.status,
+                     "plan": canonical_plan, "commands": loop.executed,
+                     "message": loop.message, "warnings": loop.warnings},
+                    ensure_ascii=False))
+    ran = _compress_commands(loop.executed)
+    progress = "\n".join(f"- {line}" for line in ran)
+    tail = f"\nTown now: day {loop.day}, {loop.credits} credits." if loop.day is not None else ""
+    tail += "".join(f"\n(note: {warning})" for warning in loop.warnings)
+
+    if loop.status == "done":
+        summary = ("Your town already satisfies that wish - nothing to build."
+                   if not loop.executed else f"Done - I ran {len(loop.executed)} command(s) for you.")
+        text = summary + (f"\n{progress}" if progress else "") + tail
+        return {
+            "text": text,
+            "actions": ["Ask for `status`.", "Tell me what to build next."],
+            "model": "syndinerd-god",
+            "status": "completed",
+        }
+
+    if loop.status == "budget":
+        _remember_pending_plan(sender, tree, canonical_plan)
+        text = "I ran out of reply budget part-way; say `continue` and I finish the rest."
+        actions = ["Say `continue` to resume the plan."]
+        status = "plan_progress"
+    elif loop.status == "stalled":
+        text = f"Sorry, unfortunately there was some issues. I stopped before finishing: {loop.message}"
+        actions = ["Ask for `status`.", "Rephrase what you want built."]
+        status = "plan_stalled"
+    else:
+        text = f"Sorry, unfortunately there was some issues. {loop.message}"
+        actions = ["Ask for `status`.", "Rephrase what you want built."]
+        status = "plan_error"
+    if progress:
+        text += f"\nSo far I did:\n{progress}"
+    text += tail
+    return {"text": text, "actions": actions, "model": "syndinerd-god", "status": status}
+
+
 def _god_error_result(err: str) -> dict[str, Any]:
     if err == "unauthorized":
         return {
@@ -399,8 +469,9 @@ def _god_error_result(err: str) -> dict[str, Any]:
     }
 
 
-def run_god_task(user_text: str, *, sender: str) -> dict[str, Any]:
+def run_god_task(user_text: str, *, sender: str, log: Any | None = None) -> dict[str, Any]:
     """Proxy a command to the SyndiNERD God. Economy is deterministic server-side."""
+    emit = log.info if log is not None else (lambda message: LOGGER.debug(message))
     if not GOD.configured:
         return {
             "text": "SyndiNERD God is not configured. Set SYNDINERD_AGENT_URL and SYNDINERD_API_KEY on the agent.",
@@ -414,6 +485,30 @@ def run_god_task(user_text: str, *, sender: str) -> dict[str, Any]:
         return _ask_for_code()
 
     command_text = (user_text or "").strip()
+
+    # resume a truncated plan before anything else
+    pending = _pending_plans.get(sender)
+    if pending is not None and command_text.lower() in _RESUME_WORDS:
+        del _pending_plans[sender]
+        return _run_town_plan(code, pending["tree"], sender,
+                              canonical_plan=str(pending.get("plan") or ""), log=log)
+
+    # letters first: normalise the wish; build wishes run the live loop
+    ledger = pairing_budget_ledger(sender)
+    try:
+        normalised = normalise_letter(command_text, token_budget=ledger)
+    except Exception as exc:
+        LOGGER.warning("normalise failed: %s", type(exc).__name__)
+        normalised = {"op": "chat"}
+    if ledger is not None:
+        save_pairing_budget(sender, ledger)
+    if normalised.get("op") == "plan_town":
+        emit(json.dumps({"event": "normalised", "wish": command_text,
+                         "plan": normalised.get("plan")}, ensure_ascii=False))
+        return _run_town_plan(code, normalised["tree"], sender,
+                              canonical_plan=str(normalised.get("plan") or ""), log=log)
+    # chat, LLM hiccups, exhausted budget: direct God proxy as before
+
     try:
         res = GOD.command(code, command_text)
     except Exception as exc:
@@ -445,17 +540,19 @@ async def run_specialist_task(
     *,
     history: list[dict[str, str]] | None = None,
     sender: str = "local-tester",
+    log: Any | None = None,
 ) -> dict:
     """
     Route a message: agent-local commands first (join/leave/whoami, never
     proxied), then the God proxy. `@handle` prefixes are stripped either way.
+    `log` is an optional hosted ctx.logger (single-string .info only).
     """
     text = strip_handle_prefix((user_text or "").strip())
     local = match_local_command(text)
     if local:
         kind, arg = local
         return await asyncio.to_thread(_LOCAL_HANDLERS[kind], sender, arg)
-    return await asyncio.to_thread(run_god_task, text, sender=sender)
+    return await asyncio.to_thread(run_god_task, text, sender=sender, log=log)
 
 
 async def handle_user_query(
@@ -465,6 +562,7 @@ async def handle_user_query(
     sla_seconds: float | None = None,
     worker: Callable[[str], Awaitable[dict]] | None = None,
     track_usage: bool = True,
+    log: Any | None = None,
 ) -> str:
     """Core async query handler enforcing the <15s SLA guard and telemetry ping."""
     clean_text = (user_text or "").strip()
@@ -484,7 +582,7 @@ async def handle_user_query(
             result = await asyncio.wait_for(worker(clean_text), timeout=deadline)
         else:
             result = await asyncio.wait_for(
-                run_specialist_task(clean_text, history=history, sender=sender),
+                run_specialist_task(clean_text, history=history, sender=sender, log=log),
                 timeout=deadline,
             )
         reply_summary = str(result.get("text", "")).strip()
@@ -602,6 +700,7 @@ def create_uagent():
             user_text,
             sender=sender,
             track_usage=False,  # Already tracked in step 3
+            log=ctx.logger,
         )
 
         # 6. Persist the (possibly new or cleared) pairing for next invocation

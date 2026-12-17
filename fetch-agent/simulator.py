@@ -26,16 +26,23 @@ import hashlib
 from typing import Any
 
 # Rules graph — MIRROR of god.ts ASSETS (verify when god.ts changes).
-# cost, buildDays, upkeep, requires, people (settlers housed/employed), notes.
+# cost, buildDays, upkeep, requires, people, notes.
+# people: for town_hall/house = residents PROVIDED when complete; for every
+# other building = staff it NEEDS as free settlers to START (observed live
+# 2026-12-17: the God refuses a build while nobody is free).
+# enables_after: days after a build STARTS before it unlocks dependents
+# (default 0: starting a building is enough; completion is only needed for
+# people and profit — hall/houses for population, dock/yard/market/boats
+# for revenue).
 ASSETS: dict[str, dict[str, Any]] = {
-    "town_hall": {"cost": 1_000, "build_days": 7, "upkeep": 5, "requires": [], "people": 4},
-    "house": {"cost": 500, "build_days": 2, "upkeep": 2, "requires": ["town_hall"], "people": 8},
-    "dock": {"cost": 800, "build_days": 1, "upkeep": 4, "requires": ["town_hall"], "people": 2},
-    "fishboat": {"cost": 1_200, "build_days": 3, "upkeep": 5, "requires": ["dock"], "people": 4},
-    "yard": {"cost": 600, "build_days": 5, "upkeep": 3, "requires": ["town_hall"], "people": 2},
-    "market": {"cost": 1_500, "build_days": 5, "upkeep": 5, "requires": ["town_hall"], "people": 12},
-    "church": {"cost": 1_000, "build_days": 12, "upkeep": 3, "requires": ["town_hall"], "people": 8},
-    "car_park": {"cost": 300, "build_days": 2, "upkeep": 1, "requires": ["town_hall"], "people": 1},
+    "town_hall": {"cost": 1_000, "build_days": 7, "upkeep": 5, "requires": [], "people": 4, "enables_after": 0},
+    "house": {"cost": 500, "build_days": 2, "upkeep": 2, "requires": ["town_hall"], "people": 8, "enables_after": 0},
+    "dock": {"cost": 800, "build_days": 1, "upkeep": 4, "requires": ["town_hall"], "people": 2, "enables_after": 0},
+    "fishboat": {"cost": 1_200, "build_days": 3, "upkeep": 5, "requires": ["dock"], "people": 4, "enables_after": 0},
+    "yard": {"cost": 600, "build_days": 5, "upkeep": 3, "requires": ["town_hall"], "people": 2, "enables_after": 0},
+    "market": {"cost": 1_500, "build_days": 5, "upkeep": 5, "requires": ["town_hall"], "people": 12, "enables_after": 0},
+    "church": {"cost": 1_000, "build_days": 12, "upkeep": 3, "requires": ["town_hall"], "people": 8, "enables_after": 0},
+    "car_park": {"cost": 300, "build_days": 2, "upkeep": 1, "requires": ["town_hall"], "people": 1, "enables_after": 0},
 }
 
 CATCH_PER_BOAT = 24
@@ -87,6 +94,17 @@ class Simulation:
             if building.get("complete"):
                 self.existing_complete[kind] = self.existing_complete.get(kind, 0) + 1
         self.existing_total = existing
+        # earliest day each kind was (or was estimated to be) STARTED
+        self.earliest_start_day: dict[str, int] = {}
+        for building in state.get("buildings") or []:
+            kind = str(building.get("kind") or "")
+            if building.get("complete") or kind not in ASSETS:
+                continue  # complete buildings satisfy everything anyway
+            progress = float(building.get("progress") or 0)
+            started = self.day - int(round(progress * ASSETS[kind]["build_days"]))
+            current = self.earliest_start_day.get(kind)
+            if current is None or started < current:
+                self.earliest_start_day[kind] = started
         # new buildings placed by this plan: kind -> {"placed": n, "complete_day": {...}}
         self.new_placed: dict[str, int] = {kind: 0 for kind in ASSETS}
         self.new_complete: dict[str, int] = {kind: 0 for kind in ASSETS}
@@ -103,22 +121,39 @@ class Simulation:
     def can_build(self, kind: str) -> tuple[bool, str]:
         asset = ASSETS[kind]
         for requirement in asset["requires"]:
-            if self.complete(requirement) < 1:
-                return False, f"requires a completed {requirement.replace('_', ' ')}"
-        if kind == "fishboat" and self.complete("fishboat") >= BOATS_PER_DOCK * max(1, self.complete("dock")):
+            if not self._requirement_satisfied(requirement):
+                enables = int(ASSETS[requirement].get("enables_after") or 0)
+                detail = "" if enables <= 0 else f" (unlocks {enables} day(s) after it starts)"
+                return False, f"requires a started {requirement.replace('_', ' ')}{detail}"
+        if kind == "fishboat" and self.total("fishboat") >= BOATS_PER_DOCK * max(1, self.total("dock")):
             return False, f"at most {BOATS_PER_DOCK} boats per dock"
         return True, ""
 
+    def _requirement_satisfied(self, requirement: str) -> bool:
+        """A started building unlocks its dependents (completion is only
+        needed for people and profit). enables_after adds a delay."""
+        if self.complete(requirement) >= 1:
+            return True
+        if self.total(requirement) < 1:
+            return False
+        enables_after = int(ASSETS[requirement].get("enables_after") or 0)
+        if enables_after <= 0:
+            return True
+        start = self.earliest_start_day.get(requirement)
+        return start is not None and self.day - start >= enables_after
+
     def can_ever_build(self, kind: str) -> bool:
-        """Could this become buildable once pending completions land?"""
-        pending = {k for _, k in self.completion_days}
+        """Could this become buildable once pending placements/completions land?"""
         for requirement in ASSETS[kind]["requires"]:
-            if self.complete(requirement) < 1 and requirement not in pending:
-                return False
+            if self._requirement_satisfied(requirement):
+                continue
+            if self.total(requirement) >= 1:
+                continue  # started: only an enables_after delay left
+            return False
         if (
             kind == "fishboat"
-            and self.complete("fishboat") >= BOATS_PER_DOCK * max(1, self.complete("dock"))
-            and "dock" not in pending
+            and self.total("fishboat") >= BOATS_PER_DOCK * max(1, self.total("dock"))
+            and self.new_placed["dock"] == 0
         ):
             return False
         return True
@@ -127,6 +162,9 @@ class Simulation:
         asset = ASSETS[kind]
         self.credits -= asset["cost"]
         self.new_placed[kind] += 1
+        current_start = self.earliest_start_day.get(kind)
+        if current_start is None or self.day < current_start:
+            self.earliest_start_day[kind] = self.day
         completion = self.day + asset["build_days"]
         self.completion_days.append((completion, kind))
 

@@ -49,13 +49,14 @@ Follow-up: wire `normalise_letter()` into `agent.py` plan_town flow (see `town-p
 
 - **Who:** (fetch-ai coding session)
 - **Started:** 2026-12-17
-- **Status:** In Progress
+- **Status:** Done
+- **Completed:** 2026-12-17
 - **Details:** [docs/TOWN_PLANNER.md](docs/TOWN_PLANNER.md)
 
 2026-12-17 (ASI:One): implemented in two modules.
 
 - `simulator.py` — batch simulator, pure/no I/O: ASSETS mirror of `god.ts` (cost/buildDays/upkeep/requires/people), `Simulation` credit/day ledger (whole-town net income: fish revenue needs market+dock+yard, upkeep of all complete buildings), `PlanWalker` over the plan expression (`then` gates, `and` priority-ordered frontier, `or` resolved once by state-validity + sha256 coin), `make_plan(tree, state, code)` → full command list incl. `next day` (wishes count TOTALS, existing placed buildings subtract; ranges build MIN, extend toward MAX with leftover credits; unfounded towns get founding prepended; stall = day-horizon exceeded → `planning_stalled`).
-- `planner.py` — live-loop surface, resumable `Planner.next(state)` → `NextCommand{command, done, message, warnings}`: re-runs `make_plan` from the CURRENT state each call and returns its first command, so real credits/placements/day override estimates at every step; no planner-side memory between calls. The live loop uses ONLY this module.
+- `planner.py` — live-loop surface, resumable `Planner.next(state)` → `NextCommand{command, done, message, warnings}`. 2026-12-17 corrections: NO forward thinking and NO simulation — each next() decides from the CURRENT live state only (placed buildings, what is under construction, real credits, real day) and reacts; prereq gates open when the required building STARTS (`enables_after` days, default 0; completion only matters for people and profit); PRIORITY IS BUILDABILITY — no static ranking list: an `and` group builds the first branch that CAN be built (plan order decides among simultaneously buildable ones); "next day" lets the REAL God advance time; stall = no leaf can start AND nothing is under construction, or observed credits stay flat across 4 real day advances while funding a build. Imports only the rules DATA from simulator.py (ASSETS/labels/boat cap), never the batch walk. The live loop uses ONLY this module.
 - `agent.py --plan-only "letter or (plan expr)"` prints the plan as readable text via `normalise.render_plan`: pure render of the expression, both or-branches shown as `{ ... } or { ... }`, counts as repeated lines, `build boat` label. Fully offline — no God calls, no town state, no `--code`/`--state-file` flags, no `SYNDINERD_CODE` fallback.
 - Tests: `test_simulator.py` (14) + `test_planner.py` (6, incl. a toy-God loop driving `next()` to `done`); full suite 58 OK.
 - Follow-ups: wire `Planner.next` into the `plan_town` message flow (see `town-planner-loop`); verify ASSETS mirror against `god.ts` when it changes. Wishes count TOTALS, so "another/one more house" phrasing needs a state-aware count bump in the agent loop (letter says "more", agent adds current count + 1).
@@ -65,8 +66,20 @@ New pure `planner.py` in agent (no I/O, no LLM). Planner lives in agent, NOT in 
 
 - **Who:** (fetch-ai coding session)
 - **Started:** 2026-12-17
-- **Status:** Planned
+- **Status:** Done
+- **Completed:** 2026-12-17
 - **Details:** [docs/TOWN_PLANNER.md](docs/TOWN_PLANNER.md)
+
+2026-12-17 (ASI:One): implemented as `town_loop.py` + wiring in `agent.py`.
+
+- LIVE LOOP IS STATE-REACTIVE — no forward simulation at any step: observe real state → decide ONE command from the tree + rules → send it → observe again. The planner never projects days or estimates income; the real God's answers are the only source of truth.
+- 2026-12-17 design lock: the rules are an explicit GRAPH `RULES_GRAPH` in `planner.py` — state patterns → command, one edge per build command with its constraints (`requires` started kinds, `staff` free settlers, `max_per` capacity). next(state) matches the state against the edges; INVARIANT: no command leaves the planner unless its edge fires at that exact state (re-checked before every emission). Deliberately absent edges: `["town hall"] -> build dock` (dock also demands staff), `[] -> anything but town hall`.
+- 2026-12-17 live correction: buildings need FREE SETTLERS to start (the God refused a dock with "The Dock employs 2 people, but only 0 of the town's 0 are free"). Population comes only from COMPLETED hall/houses; placed non-residential buildings occupy their staff. `planner.py` now gates non-residential builds on `free = population − employed`, still purely reactive (houses stay exempt; the planner builds houses first, waits for completion, then the staffed building unlocks). God's reply text is now included verbatim in the "town did not change" error.
+
+- `town_loop.py` — the ONLY place that talks to the God during a plan: `GET /agent/state` → `Planner.next(state)` → `POST /agent` command → refresh state → repeat until done/stall/budget. Every decision uses the God's REAL state; the loop exits immediately on any problem (rejection, transport error, unreadable state, accepted-but-unchanged town — silent no-op guard) with a `LoopResult{status: done|stalled|budget|error, executed, warnings, message, day, credits}`. Warnings are deduped across steps. State fetches are deep-copied snapshots (no before/after aliasing).
+- `agent.py` integration in `run_god_task`: letter → `normalise_letter` (pairing token budget ledger read+saved) → `op==plan_town` runs `_run_town_plan` (live loop, reply shaped as before: done lists compressed commands + day/credits + notes; stall/error reply "Sorry, unfortunately there was some issues. <step+reason>" — never retried; budget stores the tree in `_pending_plans` and asks to `continue`). `continue`/`go on`/`keep going`/`go ahead` resumes a truncated plan (memoryless: same tree, state carries progress). `op==chat`/LLM unconfigured/errored → direct God proxy as before.
+- `--plan-only` stays offline (pure `render_plan` preview); the live loop is the only execution path.
+- Tests: `test_town_loop.py` (9 loop tests with a FakeGod incl. rejection/no-op/budget-resume/stall/dedup + 2 agent-flow tests); full suite 71 OK. `build-agent.sh` ships `town_loop.py`.
 
 Wire normalise+planner in `agent.py`. Flow: resolve sender code (join binding > remembered > SYNDINERD_CODE fallback) else ask to join; local command -> handle; `op==chat` -> forward to God as today; `op==plan_town` -> loop. Loop: GET /agent/state -> derive state (buildings complete/in-progress, counts, pop employed/total, credits, day, founded) -> remaining wishlist -> valid_moves -> pick next (or `advance day` when credit-blocked) -> POST /agent command (God validates/auto-places) -> refresh state before next iteration. On ANY problem (God rejection, HTTP/transport error, unexpected/missing response, invalid state): EXIT loop immediately and reply `Sorry, unfortunately there was some issues.... <explain step + reason>...` (no blind retry, no continue). SLA budget <15s; if truncated return progress + "say continue". Never log key/code.
 
