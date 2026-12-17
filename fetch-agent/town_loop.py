@@ -28,6 +28,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+import placement
 from god_client import GodClient
 from planner import Planner
 from simulator import COMMAND_LABELS
@@ -35,6 +36,15 @@ from simulator import COMMAND_LABELS
 LOGGER = logging.getLogger("shipmas.town_loop")
 
 COMMAND_TO_KIND = {f"build {label}": kind for kind, label in COMMAND_LABELS.items()}
+
+# Map-chosen spots tried per build step before the loop gives up. The God
+# re-validates every spot; a refusal means "try the next deterministic
+# candidate", not a plan failure — until the candidates run out.
+MAX_COORD_TRIES = 20
+
+# Errors that mean the agent itself cannot proceed (auth/unknown town):
+# exit immediately, never retry.
+FATAL_GOD_ERRORS = {"unauthorized", "unknown code"}
 
 
 @dataclass(frozen=True)
@@ -80,8 +90,94 @@ def _progressed(before: dict[str, Any], after: dict[str, Any], command: str) -> 
         return int(after.get("day") or 0) > int(before.get("day") or 0)
     kind = COMMAND_TO_KIND.get(command)
     if kind is None:
+        # coords form: "build <label> at X Y facing F"
+        kind = COMMAND_TO_KIND.get(command.split(" at ")[0].strip())
+    if kind is None:
         return True  # command text outside the build vocabulary: trust the reply
     return _building_count(after, kind) > _building_count(before, kind)
+
+
+def _build_with_coords(
+    god: GodClient,
+    code: str,
+    kind: str,
+    state: dict[str, Any],
+    executed: list[str],
+    warnings: list[str],
+    day: int | None,
+    credits: int | None,
+    deadline: float,
+    emit: Any,
+) -> tuple[str, dict[str, Any]] | LoopResult:
+    """Pick a spot from the server maps and place the building by coords.
+
+    The agent never assumes the server auto-places: a coords-less build
+    only sets a pending proposal nobody can click. Every spot the God
+    refuses moves to the next deterministic candidate (bounded); a fatal
+    God error (auth/unknown town/transport) exits immediately.
+    """
+    label = COMMAND_LABELS.get(kind, kind)
+    try:
+        maps = god.maps(code)
+    except Exception as exc:  # transport failure: fatal, no retries
+        return LoopResult(
+            "error", executed, warnings,
+            f"building {label}: the God did not answer the maps request ({type(exc).__name__})",
+            day=day, credits=credits)
+    if not isinstance(maps, dict) or maps.get("error") or "roadsmap" not in maps:
+        err = str((maps or {}).get("error") or "unreadable maps")
+        return LoopResult(
+            "error", executed, warnings,
+            f"building {label}: could not read the town maps ({err})",
+            day=day, credits=credits)
+
+    spots = placement.candidates(kind, maps, state)
+    if not spots:
+        return LoopResult(
+            "error", executed, warnings,
+            f"building {label}: no valid spot on the maps (every placement is invalid)",
+            day=day, credits=credits)
+
+    last_reply = ""
+    tries = 0
+    for spot in spots:
+        if tries >= MAX_COORD_TRIES:
+            break
+        if time.monotonic() >= deadline:
+            return LoopResult(
+                "budget", executed, warnings,
+                "reply budget reached part-way; say continue",
+                day=day, credits=credits)
+        tries += 1
+        command = f"build {label} at {spot['x']} {spot['y']} facing {spot['facing']}"
+        emit(json.dumps({"event": "plan_try", "attempt": tries, "spot": f"{spot['x']},{spot['y']}",
+                         "facing": spot['facing']}, ensure_ascii=False))
+        try:
+            res = god.command(code, command)
+        except Exception as exc:  # transport failure: fatal, no retries
+            return LoopResult(
+                "error", executed, warnings,
+                f"the God did not answer '{command}' ({type(exc).__name__})",
+                day=day, credits=credits)
+        if isinstance(res, dict) and res.get("error"):
+            err = str(res.get("error"))
+            if err in FATAL_GOD_ERRORS:
+                return LoopResult(
+                    "error", executed, warnings,
+                    f"the God rejected '{command}': {err}",
+                    day=day, credits=credits)
+            last_reply = err
+            continue  # God-side refusal: try the next candidate
+        effects = res.get("effects") or {} if isinstance(res, dict) else {}
+        reply = str(res.get("reply") or "").strip() if isinstance(res, dict) else ""
+        if effects.get("placed"):
+            return command, res
+        last_reply = reply  # refused / pending / unexpected: next candidate
+
+    return LoopResult(
+        "error", executed, warnings,
+        f"building {label}: the God refused {tries} map-chosen spot(s). Last: {last_reply}",
+        day=day, credits=credits)
 
 
 def run_plan(
@@ -138,15 +234,29 @@ def run_plan(
                               day=day, credits=credits)
 
         command = step.command
+        kind = COMMAND_TO_KIND.get(command)
         emit(json.dumps({"event": "plan_step", "step": len(executed) + 1,
                          "command": command, "day": day, "credits": credits},
                         ensure_ascii=False))
-        res = god.command(code, command)
-        if isinstance(res, dict) and res.get("error"):
-            return LoopResult(
-                "error", executed, warnings,
-                f"the God rejected '{command}': {res.get('error')}",
-                day=day, credits=credits)
+        if kind is not None:
+            outcome = _build_with_coords(god, code, kind, state, executed,
+                                         warnings, day, credits, deadline, emit)
+            if isinstance(outcome, LoopResult):
+                return outcome
+            command, res = outcome
+        else:
+            try:
+                res = god.command(code, command)
+            except Exception as exc:  # transport failure: fatal, no retries
+                return LoopResult(
+                    "error", executed, warnings,
+                    f"the God did not answer '{command}' ({type(exc).__name__})",
+                    day=day, credits=credits)
+            if isinstance(res, dict) and res.get("error"):
+                return LoopResult(
+                    "error", executed, warnings,
+                    f"the God rejected '{command}': {res.get('error')}",
+                    day=day, credits=credits)
         reply = str(res.get("reply") or "").strip() if isinstance(res, dict) else ""
 
         after = _town_state(god.state(code))

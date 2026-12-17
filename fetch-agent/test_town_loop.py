@@ -1,36 +1,86 @@
 """Tests for the live build loop (town_loop) with a fake God."""
 
+import re
 import unittest
 
+import placement
 from simulator import ASSETS, COMMAND_LABELS
 from town_loop import run_plan
 
 
 LABEL_TO_KIND = {f"build {label}": kind for kind, label in COMMAND_LABELS.items()}
+BUILD_COORDS_RE = re.compile(r"^build (.+) at (\d+)[ ,](\d+) facing (\w+)$")
 
 
 class FakeGod:
-    """Toy God: builds complete instantly; next day pays a flat daily income."""
+    """Toy God: builds complete instantly; next day pays a flat daily income.
+
+    maps() reflects placed buildings: the loop's coords picks see the
+    occupancy the way the real God's maps would.
+    """
 
     configured = True
 
     def __init__(self, state: dict):
         self.state_value = state
         self.commands: list[str] = []
-        self.reject: str | None = None      # command text to reject
+        self.reject: str | None = None      # command text to reject (error reply)
+        self.fail_builds: int = 0           # first N build commands: God-style refusal
+        self.error_reply: str | None = None # build commands answer with this error instead
+        self.maps_broken: bool = False      # maps endpoint returns junk
         self.frozen: bool = False            # accept commands, change nothing
         self.state_broken: bool = False      # state endpoint returns junk
         self.income: int = 74                # credits per "next day"
+        self._buildings_map: list[int] = [0] * (48 * 48)
 
     def state(self, code: str) -> dict:
         if self.state_broken:
             return {}
         return {"ok": True, "city": {"state": self.state_value}}
 
+    def maps(self, code: str) -> dict:
+        if self.maps_broken:
+            return {"error": "http_500"}
+        size = 48
+        tiles = [3] * (size * size)
+        for j in range(size):
+            for i in range(44, size):
+                tiles[j * size + i] = 0  # water: the east edge is sea
+        return {
+            "ok": True,
+            "roadsmap": {"width": size, "height": size, "format": "u8-row-major",
+                         "values": tiles},
+            "buildingsmap": {"width": size, "height": size, "format": "u8-row-major",
+                             "values": list(self._buildings_map)},
+            "indexmap": {"width": size, "height": size, "format": "i16-row-major",
+                         "values": [0] * (size * size)},
+            "serverheightmap": {"width": 49, "height": 49, "format": "float32-row-major",
+                                "values": [0.5] * (49 * 49)},
+            "buildingsById": {},
+            "labels": {},
+        }
+
+    def _stamp(self, kind: str, text: str) -> None:
+        """Occupy the footprint the command named (like the God would)."""
+        match = BUILD_COORDS_RE.match(text)
+        if not match:
+            return
+        rot = {"south": 0, "west": 1, "north": 2, "east": 3}.get(match.group(4), 0)
+        x, y = int(match.group(2)), int(match.group(3))
+        rw, rh = placement.rotated_footprint(kind, rot)
+        i, j = 48 - x - rw + 1, y - 1
+        for dy in range(rh):
+            for dx in range(rw):
+                k = (j + dy) * 48 + (i + dx)
+                if 0 <= k < 48 * 48:
+                    self._buildings_map[k] = 1
+
     def command(self, code: str, text: str) -> dict:
         self.commands.append(text)
         if text == self.reject:
             return {"error": "cannot do that"}
+        if self.error_reply is not None:
+            return {"error": self.error_reply}
         if self.frozen:
             return {"reply": "ok"}
         if text == "next day":
@@ -38,19 +88,31 @@ class FakeGod:
             self.state_value["credits"] = int(self.state_value.get("credits") or 0) + self.income
             return {"reply": "a new day dawns"}
         kind = LABEL_TO_KIND.get(text)
+        if kind is None:
+            match = BUILD_COORDS_RE.match(text)
+            if match:
+                kind = LABEL_TO_KIND.get(f"build {match.group(1)}")
         if kind is not None:
+            if self.fail_builds > 0:
+                self.fail_builds -= 1
+                return {"ok": True, "reply": "That ground is taken — a building, a plaza or a road stands there, or it is water.",
+                        "effects": {}}
             self.state_value["credits"] = int(self.state_value.get("credits") or 0) - ASSETS[kind]["cost"]
             self.state_value["buildings"].append({"kind": kind, "complete": True})
+            self._stamp(kind, text)
+            return {"ok": True, "reply": "done",
+                    "effects": {"placed": {"kind": kind}, "tilesChanged": True, "creditsChanged": True}}
         return {"reply": "done"}
 
     @staticmethod
-    def town(credits: int = 10_000, buildings: list[dict] | None = None) -> dict:
+    def town(credits: int = 10_000, buildings: list[dict] | None = None,
+             founded: bool = True) -> dict:
         return {
             "day": 0,
             "credits": credits,
-            "founded": True,
+            "founded": founded,
             "buildings": buildings if buildings is not None else [
-                {"kind": "town_hall", "complete": True}],
+                {"kind": "town_hall", "complete": True}] if founded else [],
         }
 
 
@@ -62,7 +124,7 @@ EARNING_TOWN = [
     {"kind": "house", "complete": True},
     {"kind": "house", "complete": True},
     {"kind": "house", "complete": True},
-    {"kind": "dock", "complete": True},
+    {"kind": "dock", "complete": True, "id": 1, "i": 43, "j": 10, "rot": 3},
     {"kind": "yard", "complete": True},
     {"kind": "market", "complete": True},
     {"kind": "fishboat", "complete": True},
@@ -74,8 +136,10 @@ class TownLoopTests(unittest.TestCase):
         god = FakeGod(FakeGod.town())
         result = run_plan(god, "0xtest", {"t": "build", "kind": "house", "count": 2})
         self.assertEqual(result.status, "done")
-        self.assertEqual(result.executed, ["build house", "build house"])
-        self.assertEqual(god.commands, ["build house", "build house"])
+        self.assertEqual(len(result.executed), 2)
+        self.assertTrue(all(cmd.startswith("build house at ") for cmd in result.executed))
+        self.assertEqual([cmd for cmd in god.commands if cmd.startswith("build house")],
+                         result.executed)
 
     def test_loop_waits_with_next_day_until_affordable(self) -> None:
         # boat 1200cr, town has 100cr and earns 74/day: 15 days of waiting
@@ -83,7 +147,7 @@ class TownLoopTests(unittest.TestCase):
         result = run_plan(god, "0xtest", {"t": "build", "kind": "fishboat", "count": 2})
         self.assertEqual(result.status, "done")
         self.assertEqual(result.executed.count("next day"), 15)
-        self.assertEqual(result.executed[-1], "build boat")
+        self.assertTrue(result.executed[-1].startswith("build boat at "))
 
     def test_loop_done_when_town_already_satisfies_wish(self) -> None:
         god = FakeGod(FakeGod.town(buildings=[
@@ -94,32 +158,67 @@ class TownLoopTests(unittest.TestCase):
         self.assertEqual(result.executed, [])
         self.assertEqual(god.commands, [])
 
-    def test_loop_stops_on_god_rejection_without_retry(self) -> None:
+    def test_fatal_god_error_exits_after_one_attempt(self) -> None:
         god = FakeGod(FakeGod.town())
-        god.reject = "build house"
+        god.error_reply = "unauthorized"
         result = run_plan(god, "0xtest", {"t": "build", "kind": "house", "count": 2})
         self.assertEqual(result.status, "error")
-        self.assertIn("rejected 'build house'", result.message)
-        self.assertEqual(god.commands, ["build house"])  # exactly one attempt
+        self.assertIn("unauthorized", result.message)
+        self.assertEqual(len(god.commands), 1)  # exactly one attempt, no retries
 
-    def test_loop_stops_when_god_accepts_but_nothing_changes(self) -> None:
+    def test_coords_refusal_retries_next_candidate(self) -> None:
         god = FakeGod(FakeGod.town())
-        god.frozen = True
+        # the first build command (whatever spot it names) is refused
+        # God-style; the loop must move to the NEXT deterministic spot
+        god.fail_builds = 1
+        result = run_plan(god, "0xtest", {"t": "build", "kind": "house", "count": 2})
+        self.assertEqual(result.status, "done")
+        self.assertEqual(len(result.executed), 2)
+        self.assertNotEqual(result.executed[0], result.executed[1])  # different spots
+
+    def test_coords_refusals_exhaust_bounded_tries(self) -> None:
+        god = FakeGod(FakeGod.town())
+        god.fail_builds = 999  # every spot refused
         result = run_plan(god, "0xtest", {"t": "build", "kind": "house", "count": 2})
         self.assertEqual(result.status, "error")
-        self.assertIn("did not change", result.message)
-        self.assertEqual(god.commands, ["build house"])  # no spin
+        self.assertIn("refused 20 map-chosen spot(s)", result.message)
+        self.assertEqual(len(god.commands), 20)  # bounded, no blind loop
+
+    def test_maps_failure_is_fatal_for_the_step(self) -> None:
+        god = FakeGod(FakeGod.town())
+        god.maps_broken = True
+        result = run_plan(god, "0xtest", {"t": "build", "kind": "house", "count": 1})
+        self.assertEqual(result.status, "error")
+        self.assertIn("could not read the town maps", result.message)
+        self.assertEqual(god.commands, [])  # nothing sent without maps
+
+    def test_loop_accepts_but_nothing_changes_is_refusal_ladder(self) -> None:
+        god = FakeGod(FakeGod.town())
+        god.frozen = True  # "ok" replies, no placed effect, no state change
+        result = run_plan(god, "0xtest", {"t": "build", "kind": "house", "count": 2})
+        self.assertEqual(result.status, "error")
+        self.assertIn("refused 20", result.message)
+        self.assertEqual(len(god.commands), 20)
+
+    def test_loop_founds_a_new_town_by_coords(self) -> None:
+        god = FakeGod(FakeGod.town(founded=False))
+        result = run_plan(god, "0xtest", {"t": "build", "kind": "town_hall", "count": 1})
+        self.assertEqual(result.status, "done")
+        self.assertEqual(len(result.executed), 1)
+        self.assertTrue(result.executed[0].startswith("build town hall at "))
+        self.assertEqual(god.state_value["buildings"][0]["kind"], "town_hall")
 
     def test_loop_budget_by_step_count_is_resumable(self) -> None:
         god = FakeGod(FakeGod.town())
         result = run_plan(god, "0xtest", {"t": "build", "kind": "house", "count": 3},
                           max_steps=2)
         self.assertEqual(result.status, "budget")
-        self.assertEqual(result.executed, ["build house", "build house"])
+        self.assertEqual(len(result.executed), 2)
+        self.assertTrue(all(cmd.startswith("build house at ") for cmd in result.executed))
         # resume with the same tree: the state carries the progress
         resumed = run_plan(god, "0xtest", {"t": "build", "kind": "house", "count": 3})
         self.assertEqual(resumed.status, "done")
-        self.assertEqual(resumed.executed, ["build house"])
+        self.assertEqual(len(resumed.executed), 1)
 
     def test_loop_reports_stall_when_credits_stay_flat(self) -> None:
         god = FakeGod(FakeGod.town(credits=0, buildings=[
@@ -180,8 +279,9 @@ class AgentPlanFlowTests(unittest.TestCase):
             agent.PAIRINGS.unbind("user-plan")
         self.assertEqual(result["status"], "completed")
         self.assertIn("Done", result["text"])
-        self.assertIn("- build house", result["text"])
-        self.assertEqual(god.commands, ["build house", "build house"])
+        self.assertIn("- build house at ", result["text"])
+        self.assertEqual([cmd for cmd in god.commands if cmd.startswith("build house")],
+                         ["build house at 46 1 facing south", "build house at 43 1 facing south"])
 
     def test_continue_resumes_truncated_plan(self) -> None:
         import agent
@@ -196,7 +296,8 @@ class AgentPlanFlowTests(unittest.TestCase):
             agent.GOD, agent.normalise_letter = originals
             agent.PAIRINGS.unbind("user-resume")
         self.assertEqual(result["status"], "completed")
-        self.assertEqual(god.commands, ["build house", "build house"])
+        self.assertEqual(god.commands, ["build house at 46 1 facing south",
+                                        "build house at 43 1 facing south"])
         self.assertNotIn("user-resume", agent._pending_plans)
 
 

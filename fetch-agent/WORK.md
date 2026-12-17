@@ -125,3 +125,43 @@ Follow-ups (2026-12-17, ASI:One session, same chapter):
   connectives; Nemotron and GLM-5.3-Flash return empty/prose at 2000
   max_tokens.
 - Tests: 23 normalise + 15 smoke, all OK.
+
+## no-autoplace-agent-maps
+
+- **Who:** Big Pickle (opencode)
+- **Started:** 2026-12-17
+- **Status:** Done
+- **Completed:** 2026-12-17
+- **Details:** [docs/no-autoplace-use-maps.md](docs/no-autoplace-use-maps.md)
+
+Plan `/Users/sadhbh/.opencode/plan/NO_AUTOPLACE_TASKS.md`, fetch-agent side. The
+agent no longer relies on server auto-place: every build step fetches
+`GET /agent/maps?code=…` (new `GodClient.maps()`, Bearer auth smoke-tested),
+picks a deterministic spot with the rewritten pure `placement.py` (mirror of
+`god.ts` spotInvalid/roadStripTiles/servingDock/foundAtCoords; footprint law,
+plaza/road/occupancy tiles, dock road-strip rule, boat water body + 4-berth
+cap, God-coords conversion verified live: car park at 5,6 ↔ local (42,5)),
+and sends `build <label> at X Y facing F` through the town loop
+(`town_loop._build_with_coords`). God refusals move to the next candidate —
+at most 20 tries per step; fatal errors (auth/unknown town/transport,
+unreadable maps) exit immediately and the agent replies
+"Sorry, unfortunately there was some issues. <step + reason>". State is
+refreshed after every placed build; the no-op guard understands the coords
+form. Founding (`town_hall`, unfounded) proposes shore-first spots and lets
+the God judge — documented limitation: an unfounded town's maps describe the
+stored default window, founding validates against the world-origin window.
+
+Changed: `god_client.py` (+maps), `placement.py` (rewritten, pure),
+`town_loop.py` (coords flow, bounded tries, fatal exits), `test_placement.py`
+(15 tests), `test_town_loop.py` (FakeGod maps+stamping+coords, 15 tests incl.
+retry/exhaustion/fatal/maps-failure/founding), `test_smoke.py` (maps-client
+bearer test, 16 total), `build-agent.sh` (ships placement.py), new
+`docs/no-autoplace-use-maps.md`.
+
+Verified: py_compile clean across modules; test_placement 15 OK,
+test_town_loop 15 OK, test_planner/test_simulator/test_normalise OK,
+test_smoke 16 OK (.venv). Live: `build car park at 5 6` placed (id 24,
+300 credits); `build dock` / `build dock at 10 20` refused for
+affordability with nothing placed (no auto-place). Follow-ups: the
+foundings-on-foreign-window limitation above; AGENT picker rot choice
+ignores the God's `chooseFacing` jitter (God still validates).

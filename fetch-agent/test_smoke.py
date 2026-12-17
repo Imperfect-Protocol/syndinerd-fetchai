@@ -94,6 +94,29 @@ class _MockServer:
                     else:
                         self._send_json(200, parent.identity_response)
                     return
+                if self.path.startswith("/agent/maps"):
+                    parent.god_calls.append({"path": self.path, "auth": self.headers.get("Authorization")})
+                    size = 48
+                    self._send_json(200, {
+                        "ok": True,
+                        "code": "0xabc123def456",
+                        "seed": 1,
+                        "originI": 0,
+                        "originJ": 0,
+                        "founded": True,
+                        "day": 1,
+                        "serverheightmap": {"width": 49, "height": 49, "format": "float32-row-major",
+                                            "values": [0.5] * (49 * 49)},
+                        "roadsmap": {"width": size, "height": size, "format": "u8-row-major",
+                                     "values": [3] * (size * size)},
+                        "buildingsmap": {"width": size, "height": size, "format": "u8-row-major",
+                                         "values": [0] * (size * size)},
+                        "indexmap": {"width": size, "height": size, "format": "i16-row-major",
+                                     "values": [0] * (size * size)},
+                        "buildingsById": {},
+                        "labels": {"tiles": "roadsmap values are painted tile ids"},
+                    })
+                    return
                 if self.path.startswith("/agent/state"):
                     parent.god_calls.append({"path": self.path, "auth": self.headers.get("Authorization")})
                     self._send_json(200, {"ok": True, "city": {"state": {"day": 3, "credits": 10443}}})
@@ -267,6 +290,15 @@ class FetchAgentSmokeTests(unittest.TestCase):
         reply = asyncio.run(agent.handle_user_query("status", sender="agent1qbadcode", track_usage=False))
         self.assertIn("doesn't match a town", reply.lower())
         self.assertIn("status: unknown_code", reply)
+
+    def test_maps_client_uses_bearer_header(self) -> None:
+        agent.PAIRINGS.bind("agent1qmaps", agent.Binding(code="0xabc123def456", town_name="T", day=1, founded=True))
+        maps = agent.GOD.maps("0xabc123def456")
+        self.assertTrue(maps.get("ok"))
+        self.assertEqual(len(maps["roadsmap"]["values"]), 48 * 48)
+        call = self.mock.god_calls[-1]
+        self.assertEqual(call["path"], "/agent/maps?code=0xabc123def456")
+        self.assertEqual(call["auth"], "Bearer test-god-key")
 
     def test_session_control_frames_extract_empty_text_and_skip_telemetry(self) -> None:
         frames = [

@@ -75,3 +75,6 @@ class GodClient:
 
     def identity(self, code: str) -> dict[str, Any]:
         return self._get(f"/agent/identity?code={code}")
+
+    def maps(self, code: str) -> dict[str, Any]:
+        return self._get(f"/agent/maps?code={code}")
