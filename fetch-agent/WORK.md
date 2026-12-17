@@ -410,7 +410,7 @@ unchanged. 34 placement tests; all suites green; dist rebuilt.
 
 Follow-up (2026-12-17, same chapter, user-directed, ChatGPT-reviewed spec):
 the spatial maps were REWRITTEN wholesale to the specified pipeline —
-square-outline nearest-feature search (perimeters r=1..8, Chebyshev,
+square-outline nearest-feature search (perimeters r=1..18, Chebyshev, HEAT_K=6 after the user's tuning,
 first match, 49 when nothing), the raw scans over the building map (bids,
 predicate value > 0 per GPT's correction — the naive value > 1 missed
 building id 1) and the invalid map (== 1), lognormal heat (peak at K=8,

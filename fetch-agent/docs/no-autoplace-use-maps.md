@@ -41,9 +41,10 @@ up with the standing sorry-reply.
     (`(1,1)` = north-east corner): verified live against the real town —
     `build car park at 5 6` ↔ local (42, 5), rot 0.
 - **AGENT-2 — the spatial maps (specified, executed exactly)**:
-  1. constants: `MAP_SIZE = 48`, `MAX_RADIUS = 8`,
-     `NO_FEATURE_DISTANCE = 49`, `HEAT_K = 8.0`, `HEAT_LOG_SIGMA = 0.5`,
-     `COLD_GAUSSIAN_SIGMA = 8.0`, `MERGE_SENSITIVITY = 8.0`;
+  1. constants: `MAP_SIZE = 48`, `MAX_RADIUS = 18`,
+     `NO_FEATURE_DISTANCE = 49`, `HEAT_K = 6.0`, `HEAT_LOG_SIGMA = 0.5`,
+     `COLD_GAUSSIAN_SIGMA = 8.0`, `MERGE_SENSITIVITY = 8.0` (the user
+     tuned HEAT_K 8→6 and MAX_RADIUS 8→18);
   2. `invalidmap[i, j] = 0 if valid(i, j) else 1` — the binary validity
      map, written to the bundle as uint8 (0/255);
   3. `square_outline_coords(r)`: every offset with
@@ -52,7 +53,7 @@ up with the standing sorry-reply.
      `NO_FEATURE_DISTANCE` (49) when nothing matches — no accumulation;
   4. valid cells scan for the nearest building and the nearest invalid
      cell; invalid cells get `heatmap = 0`, `coldmap = 1`;
-  5. `heatmap = lognormal_heat(raw)` — a lognormal peak at K = 8
+  5. `heatmap = lognormal_heat(raw)` — a lognormal peak at K = 6
      (maximum 1), decaying on either side; the 49 sentinel → 0;
   6. `coldmap = gaussian_cold(raw)` — a Gaussian decaying with the
      distance from invalid terrain; the 49 sentinel → 0; invalid cells

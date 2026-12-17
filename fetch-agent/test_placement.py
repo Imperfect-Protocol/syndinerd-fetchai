@@ -297,9 +297,9 @@ class MapGenerationTests(unittest.TestCase):
         maps, state = self._stamped([(10, 10, 1)])
         picker = placement.HeatPicker("house", maps, state)
         index = maps["indexmap"]["values"]
-        # a valid tile 8 away from the building tile: the heat peak
-        k_peak = 10 * placement.SIZE + 18  # Chebyshev 8 from (10, 10)
-        self.assertEqual(placement.scan_nearest(18, 10, index, placement.building_predicate), 8)
+        # a valid tile 6 away from the building tile: the heat peak (K=6)
+        k_peak = 10 * placement.SIZE + 16  # Chebyshev 6 from (10, 10)
+        self.assertEqual(placement.scan_nearest(16, 10, index, placement.building_predicate), 6)
         self.assertAlmostEqual(picker.heat[k_peak], 1.0, places=9)
         # decay on either side of the peak
         self.assertLess(picker.heat[10 * placement.SIZE + 12], 1.0)
@@ -315,11 +315,11 @@ class MapGenerationTests(unittest.TestCase):
         self.assertEqual(placement.lognormal_heat(placement.NO_FEATURE_DISTANCE), 0.0)
         self.assertEqual(placement.gaussian_cold(placement.NO_FEATURE_DISTANCE), 0.0)
 
-    def test_lognormal_heat_peak_at_k8(self) -> None:
-        self.assertAlmostEqual(placement.lognormal_heat(8.0), 1.0, places=12)
-        # symmetric in log space: d=4 and d=16 decay equally
-        self.assertAlmostEqual(placement.lognormal_heat(4.0), placement.lognormal_heat(16.0), places=12)
-        self.assertLess(placement.lognormal_heat(4.0), 1.0)
+    def test_lognormal_heat_peak_at_k6(self) -> None:
+        self.assertAlmostEqual(placement.lognormal_heat(placement.HEAT_K), 1.0, places=12)
+        # symmetric in log space: d=3 and d=12 decay equally around K=6
+        self.assertAlmostEqual(placement.lognormal_heat(3.0), placement.lognormal_heat(12.0), places=12)
+        self.assertLess(placement.lognormal_heat(3.0), 1.0)
         self.assertEqual(placement.lognormal_heat(0.0), 0.0)
         self.assertEqual(placement.lognormal_heat(placement.NO_FEATURE_DISTANCE), 0.0)
 
