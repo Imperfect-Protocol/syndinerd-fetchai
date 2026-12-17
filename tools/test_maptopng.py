@@ -14,19 +14,53 @@ import maptopng  # noqa: E402
 
 
 class ParsePairTests(unittest.TestCase):
-    def test_args_and_line(self) -> None:
-        pairs = maptopng.parse_pairs(["heat=0x00ff"], None)
+    def test_text_tokens(self) -> None:
+        pairs, local = maptopng.parse_pairs("heat=0x00ff")
         self.assertEqual(pairs, [("heat", b"\x00\xff")])
-        line = 'placement maps kind=house heat=0x0102 cold=0xff00 weights=0x00aa'
-        pairs = maptopng.parse_pairs([], line)
-        self.assertEqual([name for name, _ in pairs], ["heat", "cold", "weights"])
+        self.assertIsNone(local)
+        pairs, local = maptopng.parse_pairs("kind=house heat=0x0102 cold=0xff00 weight=0x00aa")
+        self.assertEqual([name for name, _ in pairs], ["heat", "cold", "weight"])
         self.assertEqual(pairs[0][1], b"\x01\x02")
+        self.assertIsNone(local)
+
+    def test_file_bundle_with_local_marker(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "house-0001.txt"
+            path.write_text("# SyndiNERD placement maps kind=house\n"
+                            "heat=0x0102 cold=0xff00 weight=0x00aa\n"
+                            "local=17,23\n")
+            sources = maptopng.collect_sources([str(path)], None)
+            self.assertEqual(len(sources), 1)
+            stem, pairs, local, default_dir = sources[0]
+            self.assertEqual(stem, "house-0001")
+            self.assertEqual([name for name, _ in pairs], ["heat", "cold", "weight"])
+            self.assertEqual(local, (17, 23))
+            self.assertEqual(default_dir, Path(tmp))
+
+    def test_directory_walk_skips_non_bundles(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "house-0001.txt").write_text("heat=0x0102 cold=0x0304 weight=0x0506\nlocal=1,2\n")
+            (Path(tmp) / "notes.txt").write_text("no maps here")
+            (Path(tmp) / "nested").mkdir()
+            sources = maptopng.collect_sources([tmp], None)
+            self.assertEqual(len(sources), 1)
+            stem, pairs, local, default_dir = sources[0]
+            self.assertEqual(stem, "house-0001")
+            self.assertEqual(local, (1, 2))
+
+    def test_missing_file_raises(self) -> None:
+        with self.assertRaises(ValueError):
+            maptopng.collect_sources(["/tmp/definitely-not-a-map-file.txt"], None)
 
     def test_rejects_non_hex(self) -> None:
+        # "heat=zz" is neither a valid token nor an existing file: the CLI
+        # surfaces it as an error
         with self.assertRaises(ValueError):
-            maptopng.parse_pairs(["heat=zz"], None)
+            maptopng.collect_sources(["heat=zz"], None)
         with self.assertRaises(ValueError):
-            maptopng.parse_pairs([], None)
+            maptopng.collect_sources([], None)
 
 
 class RenderTests(unittest.TestCase):

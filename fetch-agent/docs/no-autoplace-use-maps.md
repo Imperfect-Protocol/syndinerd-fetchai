@@ -130,14 +130,22 @@ remains the reliable path.)
 
 ## Seeing the maps
 
-Every build step logs its placement maps through the agent's logger
-(`ctx.logger` on hosted — they show up in `avctl hosting logs`; DEBUG
-locally) as one plain `name=0x…` uint8-token line: `heat` (the attraction response), `cold` (the penalty response)
-and `weights` (heat − cold, forbidden tiles zeroed) — each min-max scaled
-to 0..255 (bright = high). The `plan_try` event carries the picked local
-tile. Convert them into images with the dependency-free tool:
+The maps are never logged — the agent writes them to FILES with
+`--log-maps <directory>` (or `AGENT_LOG_MAPS_DIR` in the environment):
+each build step produces one bundle file `<dir>/<kind>-<seq>.txt` with
+`heat=0x… cold=0x… weight=0x…` (uint8, min-max scaled to 0..255, bright
+= high) — `heat` is the attraction response, `cold` the penalty response,
+`weight` the combined map (heat − cold, forbidden tiles zeroed) — and
+appends the picked local tile as `local=i,j` after a successful
+placement. `tools/maptopng.py` walks a directory (one level, files only,
+non-bundles skipped) or converts a single bundle, writing
+`<stem>_<map>.png` next to the file — or into `--out`:
 
 ```bash
-python3 tools/maptopng.py --line "<placement maps log line>"   --out /tmp/pngs --i 17 --j 23 --scale 12
-# -> /tmp/pngs/heat.png cold.png weights.png (marker = magenta tile)
+./agent.sh run --log-maps /tmp/maps   # or AGENT_LOG_MAPS_DIR=/tmp/maps
+python3 tools/maptopng.py /tmp/maps                # every bundle -> /tmp/maps/*_heat/_cold/_weight.png
+python3 tools/maptopng.py /tmp/maps/house-0002.txt # one bundle
+python3 tools/maptopng.py /tmp/maps --out /tmp/pngs
 ```
+Default upscale is 8 (384×384); `--scale` overrides. The picked tile is
+marked magenta from the bundle's `local=` line; `--i/--j` override.

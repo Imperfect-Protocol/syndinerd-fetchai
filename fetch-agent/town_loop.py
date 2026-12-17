@@ -23,6 +23,7 @@ Rules (WORK.md, town-planner-loop):
 
 import copy
 import json
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -133,10 +134,11 @@ def _build_with_coords(
             day=day, credits=credits)
 
     picker = placement.HeatPicker(kind, maps, state)
-    # the placement maps ride the ctx.logger channel: one plain string per
-    # step (StorageLogger takes a single argument), `name=0x…` tokens so
-    # tools/maptopng.py can parse them straight from the hosted log
-    emit(f"placement maps kind={kind} {placement.maps_hex(picker)}")
+    # maps go to files (AGENT_LOG_MAPS_DIR), never to the log
+    maps_dir = os.environ.get("AGENT_LOG_MAPS_DIR", "").strip()
+    maps_path = placement.write_maps_file(maps_dir, kind, picker) if maps_dir else None
+    if maps_path is not None:
+        emit(f"placement maps written: {maps_path}")
     if not picker.by_tile:
         diagnosis = placement.find_spot(kind, maps, state)
         reason = (diagnosis or {}).get("reason") or "every placement is invalid"
@@ -183,6 +185,9 @@ def _build_with_coords(
         effects = res.get("effects") or {} if isinstance(res, dict) else {}
         reply = str(res.get("reply") or "").strip() if isinstance(res, dict) else ""
         if effects.get("placed"):
+            if maps_path is not None:
+                with open(maps_path, "a", encoding="utf-8") as fh:
+                    fh.write(f"local={spot['i']},{spot['j']}\n")
             return command, res
         last_reply = reply  # refused / pending / unexpected: next candidate
 

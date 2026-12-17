@@ -762,7 +762,14 @@ def main() -> None:
     parser.add_argument(
         "--debug",
         action="store_true",
-        help="Enable debug logging (shows LLM normalisation prompt/output).",
+        help="CLI only: log diagnostics to stdout (the runtime logs via ctx.logger).",
+    )
+    parser.add_argument(
+        "--log-maps",
+        type=str,
+        default=None,
+        metavar="DIRECTORY",
+        help="Write the placement maps (heat/cold/weights, 0x… uint8) into this directory; tools/maptopng.py renders them.",
     )
     parser.add_argument(
         "--plan-only",
@@ -772,6 +779,9 @@ def main() -> None:
              "Pure simulation preview: no SyndiNERD app calls, no town state.",
     )
     args = parser.parse_args()
+
+    if args.log_maps:
+        os.environ["AGENT_LOG_MAPS_DIR"] = args.log_maps
 
     cli_log = None
     if args.debug:

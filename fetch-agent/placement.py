@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import hashlib
 import random
+from pathlib import Path
 from typing import Any, Iterable
 
 SIZE = 48
@@ -605,9 +606,26 @@ def maps_hex(picker: "HeatPicker") -> str:
     parts = [
         "heat=0x" + quantise_to_uint8(picker.heat).hex(),
         "cold=0x" + quantise_to_uint8(picker.cold).hex(),
-        "weights=0x" + quantise_to_uint8(picker.weights).hex(),
+        "weight=0x" + quantise_to_uint8(picker.weights).hex(),
     ]
     return " ".join(parts)
+
+
+def write_maps_file(directory: str, kind: str, picker: "HeatPicker") -> Path:
+    """Write the placement maps as one `name=0x…` bundle file into
+    `directory` (created if needed), named `<kind>-<seq>.txt` per process.
+    tools/maptopng.py reads such a file directly."""
+    folder = Path(directory)
+    folder.mkdir(parents=True, exist_ok=True)
+    seq = _MAPS_SEQ[0]
+    _MAPS_SEQ[0] += 1
+    path = folder / f"{kind}-{seq:04d}.txt"
+    header = f"# SyndiNERD placement maps kind={kind}\n"
+    path.write_text(header + maps_hex(picker) + "\n", encoding="utf-8")
+    return path
+
+
+_MAPS_SEQ = [1]
 
 
 class HeatPicker:

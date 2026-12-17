@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
 """Convert logged placement maps into PNG images.
 
-The Fetch agent logs its placement pipeline's maps as `name=0x…` tokens
-(uint8 values, see fetch-agent/placement.py `maps_hex`). This tool turns
-each map into a 48×48 grid PNG, upscaled by --scale, with an optional
-marker on the picked tile.
+The Fetch agent writes its placement pipeline's maps as `name=0x…`
+bundles (uint8 values, see fetch-agent/placement.py `write_maps_file`).
+This tool converts them into 48×48 grid PNGs, upscaled by --scale
+(default 8), marking the picked tile when the bundle carries a
+`local=i,j` line.
 
 Usage:
-  python3 tools/maptopng.py heat=0x… cold=0x… weights=0x… [--out DIR]
-      [--i I --j J] [--scale 16]
-  python3 tools/maptopng.py --line "<pasted log line>" [--out DIR]
+  python3 tools/maptopng.py /tmp/maps                     # every file in the directory (no recursion)
+  python3 tools/maptopng.py /tmp/maps/house-0002.txt      # one file
+  python3 tools/maptopng.py heat=0x… cold=0x… weight=0x…  # raw tokens
+  python3 tools/maptopng.py /tmp/maps --out /tmp/pngs     # chosen directory
 
-Each map becomes <DIR>/<name>.png. Grayscale: bright = high value
-(bright heat = attractive, bright cold = penalised, bright weights = the
-roll's favourite ground). The --i/--j marker paints the picked local
-tile magenta.
+Each bundle file <stem>.txt produces <stem>_heat.png, <stem>_cold.png and
+<stem>_weight.png — next to the file, or in --out when given. Non-bundle
+files in a directory are skipped. Grayscale: bright = high value.
 """
 
 from __future__ import annotations
@@ -28,23 +29,72 @@ import zlib
 from pathlib import Path
 
 _PAIR_RE = re.compile(r"([A-Za-z_]+)\s*=\s*0x([0-9a-fA-F]+)")
+_LOCAL_RE = re.compile(r"^local=(\d+)\s*,\s*(\d+)\s*$", re.MULTILINE)
 MARKER = (255, 0, 255)
 
 
-def parse_pairs(args: list[str], line: str | None) -> list[tuple[str, bytes]]:
-    """`name=0x…` pairs from the command line and/or a pasted log line."""
-    pairs: list[tuple[str, bytes]] = []
-    for arg in args:
-        match = _PAIR_RE.fullmatch(arg.strip())
-        if not match:
-            raise ValueError(f"expected name=0x…, got: {arg!r}")
-        pairs.append((match.group(1), bytes.fromhex(match.group(2))))
-    if line:
-        for match in _PAIR_RE.finditer(line):
-            pairs.append((match.group(1), bytes.fromhex(match.group(2))))
+def parse_pairs(text: str) -> tuple[list[tuple[str, bytes]], tuple[int, int] | None]:
+    """`name=0x…` pairs in one text blob, plus its `local=i,j` marker."""
+    pairs = [(m.group(1), bytes.fromhex(m.group(2))) for m in _PAIR_RE.finditer(text)]
+    marker = _LOCAL_RE.search(text)
+    local = (int(marker.group(1)), int(marker.group(2))) if marker else None
+    return pairs, local
+
+
+def _read_bundle(path: Path) -> tuple[str, list[tuple[str, bytes]], tuple[int, int] | None, Path] | None:
+    """A bundle file's maps + marker, or None when it holds none."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    pairs, local = parse_pairs(text)
     if not pairs:
-        raise ValueError("no maps given (use name=0x… or --line)")
-    return pairs
+        return None
+    return path.stem, pairs, local, path.parent
+
+
+def collect_sources(paths: list[str], line: str | None) -> list[tuple[str | None, list[tuple[str, bytes]], tuple[int, int] | None, Path]]:
+    """Resolve the positional arguments into render sources.
+
+    A source is (stem-or-None, map pairs, local marker, default output
+    directory): file/directory arguments carry their stem and their own
+    directory; bare `name=0x…` tokens and --line render as <name>.png in
+    the current directory. Directory walking is one level deep, files
+    only; non-bundle files are skipped with a note."""
+    sources: list[tuple[str | None, list[tuple[str, bytes]], tuple[int, int] | None, Path]] = []
+    bare: list[tuple[str, bytes]] = []
+    for path_str in paths:
+        pair_match = _PAIR_RE.fullmatch(path_str.strip())
+        if pair_match:
+            bare.append((pair_match.group(1), bytes.fromhex(pair_match.group(2))))
+            continue
+        p = Path(path_str)
+        if p.is_dir():
+            for entry in sorted(p.iterdir()):
+                if not entry.is_file():
+                    continue
+                bundle = _read_bundle(entry)
+                if bundle is None:
+                    print(f"skipped {entry} (no maps)", file=sys.stderr)
+                    continue
+                sources.append(bundle)
+            continue
+        if p.is_file():
+            bundle = _read_bundle(p)
+            if bundle is None:
+                raise ValueError(f"{p} contains no maps")
+            sources.append(bundle)
+            continue
+        raise ValueError(f"expected name=0x…, a map file, or a directory, got: {path_str!r}")
+    if line:
+        pairs, local = parse_pairs(line)
+        if pairs:
+            sources.append((None, pairs, local, Path.cwd()))
+    if bare:
+        sources.append((None, bare, None, Path.cwd()))
+    if not sources:
+        raise ValueError("no maps given (use a file, a directory, name=0x…, or --line)")
+    return sources
 
 
 def render(data: bytes, spot: tuple[int, int] | None) -> list[list[tuple[int, int, int]]]:
@@ -71,8 +121,7 @@ def upscale(grid: list[list[tuple[int, int, int]]], scale: int) -> list[list[tup
         for pixel in row:
             wide.extend([pixel] * scale)
         for _ in range(scale):
-            grown_row = list(wide)
-            grown.append(grown_row)
+            grown.append(list(wide))
     return grown
 
 
@@ -99,23 +148,29 @@ def write_png(path: Path, grid: list[list[tuple[int, int, int]]]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("pairs", nargs="*", help="name=0x… map values (uint8)")
-    parser.add_argument("--line", default=None,
-                        help="a pasted log line containing name=0x… pairs")
-    parser.add_argument("--out", default=".", help="output directory")
-    parser.add_argument("--scale", type=int, default=16, help="upscale factor")
+    parser.add_argument("paths", nargs="*",
+                        help="bundle files, a directory to walk, or name=0x… tokens")
+    parser.add_argument("--out", default=None,
+                        help="output directory (default: next to each input file)")
+    parser.add_argument("--scale", type=int, default=8, help="upscale factor")
     parser.add_argument("--i", type=int, default=None, help="picked local tile i (0-based)")
     parser.add_argument("--j", type=int, default=None, help="picked local tile j (0-based)")
+    parser.add_argument("--line", default=None,
+                        help="a pasted log line containing name=0x… pairs")
     args = parser.parse_args(argv)
 
-    spot = (args.i, args.j) if args.i is not None and args.j is not None else None
-    out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
-    for name, data in parse_pairs(args.pairs, args.line):
-        grid = upscale(render(data, spot), args.scale)
-        path = out / f"{name}.png"
-        write_png(path, grid)
-        print(path)
+    sources = collect_sources(args.paths, args.line)
+    out = Path(args.out) if args.out else None
+    if out is not None:
+        out.mkdir(parents=True, exist_ok=True)
+    for stem, pairs, local, default_dir in sources:
+        spot = (args.i, args.j) if args.i is not None and args.j is not None else local
+        for name, data in pairs:
+            filename = f"{stem}_{name}.png" if stem else f"{name}.png"
+            dest_dir = out if out is not None else default_dir
+            path = dest_dir / filename
+            write_png(path, upscale(render(data, spot), args.scale))
+            print(path)
     return 0
 
 

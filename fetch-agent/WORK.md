@@ -318,6 +318,28 @@ single-string line per build step, `name=0x…` tokens, parseable straight
 from the hosted log by the tool. Test asserts the line reaches a fake
 ctx.logger.
 
+Follow-up (same chapter, user-directed): maps go to FILES, not to the
+log. New agent option `--log-maps <directory>` (sets
+`AGENT_LOG_MAPS_DIR`, also readable straight from .env): each build step
+writes one bundle file `<dir>/<kind>-<seq>.txt` with
+`heat=0x… cold=0x… weights=0x…` (uint8, min-max scaled) and, after a
+successful placement, appends the picked local tile as `local=i,j`. The
+ctx.logger only receives a one-line pointer ("placement maps written:
+<path>"). `tools/maptopng.py` now opens such bundle files directly
+(positional file path) and auto-marks the picked tile from the `local=`
+line (--i/--j still override). 8 tool tests, 20 town-loop tests (bundle
+written + marker + pointer line), all suites green; dist rebuilt.
+
+Follow-up (same chapter, user-directed): maptopng got the bulk workflow —
+`python3 tools/maptopng.py <dir>` walks one level (files only, non-bundle
+files skipped with a note) and converts every bundle;
+`maptopng.py <file>` converts a single one. Output naming is
+`<stem>_heat.png`, `<stem>_cold.png`, `<stem>_weight.png` (the bundle
+token renamed weights->weight) next to the input file, or in `--out`;
+default upscale 8. The single-text `parse_pairs(text)` keeps --line
+support. 9 tool tests (dir walk with skip, single file, naming, errors);
+all suites green; dist rebuilt.
+
 Follow-up (same chapter, user-directed): ctx.logger is THE ONLY LOGGER —
 no module-level stderr logging anywhere. `logging.basicConfig` and every
 module LOGGER removed (agent.py, town_loop.py, normalise.py,

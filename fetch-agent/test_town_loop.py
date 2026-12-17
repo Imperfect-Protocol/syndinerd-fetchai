@@ -1,7 +1,9 @@
 """Tests for the live build loop (town_loop) with a fake God."""
 
+import os
 import re
 import unittest
+from pathlib import Path
 
 import placement
 from simulator import ASSETS, COMMAND_LABELS
@@ -373,24 +375,34 @@ class AgentPlanFlowTests(unittest.TestCase):
         self.assertIn("already satisfies that wish", result["text"])
         self.assertEqual(god.commands, [])
 
-    def test_maps_logged_via_ctx_logger(self) -> None:
-        # the placement maps ride the ctx.logger channel (hosted logs) as
-        # one plain `name=0x…` line per build step
-        class FakeLog:
-            def __init__(self) -> None:
-                self.lines: list[str] = []
+    def test_maps_written_to_files(self) -> None:
+        # maps go to files (AGENT_LOG_MAPS_DIR), never to the log; the
+        # bundle carries the three maps plus the picked-tile marker, and
+        # ctx.logger only gets a short pointer line
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            class FakeLog:
+                def __init__(self) -> None:
+                    self.lines: list[str] = []
 
-            def info(self, message: str) -> None:
-                self.lines.append(message)
+                def info(self, message: str) -> None:
+                    self.lines.append(message)
 
-        god = FakeGod(FakeGod.town())
-        log = FakeLog()
-        result = run_plan(god, "0xtest", {"t": "build", "kind": "house", "count": 1}, log=log)
-        self.assertEqual(result.status, "done")
-        maps_lines = [line for line in log.lines if line.startswith("placement maps kind=house ")]
-        self.assertEqual(len(maps_lines), 1)
-        for name in ("heat", "cold", "weights"):
-            self.assertIn(f"{name}=0x", maps_lines[0])
+            god = FakeGod(FakeGod.town())
+            log = FakeLog()
+            os.environ["AGENT_LOG_MAPS_DIR"] = tmp
+            try:
+                result = run_plan(god, "0xtest", {"t": "build", "kind": "house", "count": 1}, log=log)
+            finally:
+                os.environ.pop("AGENT_LOG_MAPS_DIR", None)
+            self.assertEqual(result.status, "done")
+            files = sorted(Path(tmp).glob("house-*.txt"))
+            self.assertEqual(len(files), 1)
+            text = files[0].read_text()
+            for name in ("heat=0x", "cold=0x", "weight=0x", "local="):
+                self.assertIn(name, text)
+            written = [line for line in log.lines if line.startswith("placement maps written: ")]
+            self.assertEqual(len(written), 1)
 
     def test_run_plan_uses_caller_provided_state(self) -> None:
         god = FakeGod(FakeGod.town())
