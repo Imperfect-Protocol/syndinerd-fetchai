@@ -27,6 +27,7 @@ class FakeGod:
         self.reject: str | None = None      # command text to reject (error reply)
         self.fail_builds: int = 0           # first N build commands: God-style refusal
         self.error_reply: str | None = None # build commands answer with this error instead
+        self.refusal_reply: str | None = None  # the reply text a refusal carries (None = default wording)
         self.maps_broken: bool = False      # maps endpoint returns junk
         self.frozen: bool = False            # accept commands, change nothing
         self.state_broken: bool = False      # state endpoint returns junk
@@ -95,8 +96,9 @@ class FakeGod:
         if kind is not None:
             if self.fail_builds > 0:
                 self.fail_builds -= 1
-                return {"ok": True, "reply": "That ground is taken — a building, a plaza or a road stands there, or it is water.",
-                        "effects": {}}
+                reply = "That ground is taken — a building, a plaza or a road stands there, or it is water." \
+                    if self.refusal_reply is None else self.refusal_reply
+                return {"ok": True, "reply": reply, "effects": {}}
             self.state_value["credits"] = int(self.state_value.get("credits") or 0) - ASSETS[kind]["cost"]
             self.state_value["buildings"].append({"kind": kind, "complete": True})
             self._stamp(kind, text)
@@ -111,23 +113,24 @@ class FakeGod:
             "day": 0,
             "credits": credits,
             "founded": founded,
-            "buildings": buildings if buildings is not None else [
-                {"kind": "town_hall", "complete": True}] if founded else [],
+            "buildings": buildings if buildings is not None else (
+                [{"kind": "town_hall", "complete": True, "id": 1, "i": 20, "j": 20, "rot": 0}]
+                if founded else []),
         }
 
 
 # hall + 4 houses + dock + yard + market + fishboat, all complete:
 # 36 housed, 20 employed, 16 free — a physically possible staffed town
 EARNING_TOWN = [
-    {"kind": "town_hall", "complete": True},
+    {"kind": "town_hall", "complete": True, "id": 1, "i": 20, "j": 20, "rot": 0},
     {"kind": "house", "complete": True},
     {"kind": "house", "complete": True},
     {"kind": "house", "complete": True},
     {"kind": "house", "complete": True},
-    {"kind": "dock", "complete": True, "id": 1, "i": 43, "j": 10, "rot": 3},
+    {"kind": "dock", "complete": True, "id": 2, "i": 43, "j": 10, "rot": 3},
     {"kind": "yard", "complete": True},
     {"kind": "market", "complete": True},
-    {"kind": "fishboat", "complete": True},
+    {"kind": "fishboat", "complete": True, "id": 3, "i": 45, "j": 10, "rot": 0, "dockId": 2},
 ]
 
 
@@ -181,7 +184,7 @@ class TownLoopTests(unittest.TestCase):
         god.fail_builds = 999  # every spot refused
         result = run_plan(god, "0xtest", {"t": "build", "kind": "house", "count": 2})
         self.assertEqual(result.status, "error")
-        self.assertIn("refused 20 map-chosen spot(s)", result.message)
+        self.assertIn("refused all 20 map-chosen spots", result.message)
         self.assertEqual(len(god.commands), 20)  # bounded, no blind loop
 
     def test_maps_failure_is_fatal_for_the_step(self) -> None:
@@ -197,7 +200,16 @@ class TownLoopTests(unittest.TestCase):
         god.frozen = True  # "ok" replies, no placed effect, no state change
         result = run_plan(god, "0xtest", {"t": "build", "kind": "house", "count": 2})
         self.assertEqual(result.status, "error")
-        self.assertIn("refused 20", result.message)
+        self.assertIn("refused all 20 map-chosen spots", result.message)
+        self.assertEqual(len(god.commands), 20)
+
+    def test_refusal_without_reply_says_so(self) -> None:
+        god = FakeGod(FakeGod.town())
+        god.fail_builds = 999
+        god.refusal_reply = ""  # the God refused without any explanation
+        result = run_plan(god, "0xtest", {"t": "build", "kind": "house", "count": 2})
+        self.assertEqual(result.status, "error")
+        self.assertIn("the God gave no refusal detail", result.message)
         self.assertEqual(len(god.commands), 20)
 
     def test_loop_founds_a_new_town_by_coords(self) -> None:
@@ -280,8 +292,15 @@ class AgentPlanFlowTests(unittest.TestCase):
         self.assertEqual(result["status"], "completed")
         self.assertIn("Done", result["text"])
         self.assertIn("- build house at ", result["text"])
-        self.assertEqual([cmd for cmd in god.commands if cmd.startswith("build house")],
-                         ["build house at 46 1 facing south", "build house at 43 1 facing south"])
+        houses = [cmd for cmd in god.commands if cmd.startswith("build house")]
+        self.assertEqual(len(houses), 2)
+        self.assertNotEqual(houses[0], houses[1])
+        for cmd in houses:
+            match = BUILD_COORDS_RE.match(cmd)
+            self.assertIsNotNone(match)
+            x, y = int(match.group(2)), int(match.group(3))
+            self.assertTrue(1 <= x <= 48 and 1 <= y <= 48)
+            self.assertIn(match.group(4), ("south", "west", "north", "east"))
 
     def test_continue_resumes_truncated_plan(self) -> None:
         import agent
@@ -296,8 +315,10 @@ class AgentPlanFlowTests(unittest.TestCase):
             agent.GOD, agent.normalise_letter = originals
             agent.PAIRINGS.unbind("user-resume")
         self.assertEqual(result["status"], "completed")
-        self.assertEqual(god.commands, ["build house at 46 1 facing south",
-                                        "build house at 43 1 facing south"])
+        houses = [cmd for cmd in god.commands if cmd.startswith("build house")]
+        self.assertEqual(len(houses), 2)
+        self.assertNotEqual(houses[0], houses[1])
+        self.assertTrue(all(BUILD_COORDS_RE.match(cmd) for cmd in houses))
         self.assertNotIn("user-resume", agent._pending_plans)
 
 

@@ -426,11 +426,13 @@ def _run_town_plan(code: str, tree: dict[str, Any], sender: str,
         actions = ["Say `continue` to resume the plan."]
         status = "plan_progress"
     elif loop.status == "stalled":
-        text = f"Sorry, unfortunately there was some issues. I stopped before finishing: {loop.message}"
+        reason = loop.message or "the plan has no next step for the town's current state"
+        text = f"Sorry, I stopped before finishing: {reason}"
         actions = ["Ask for `status`.", "Rephrase what you want built."]
         status = "plan_stalled"
     else:
-        text = f"Sorry, unfortunately there was some issues. {loop.message}"
+        reason = loop.message or "no explanation came back from the God"
+        text = f"Sorry, the plan could not finish: {reason}"
         actions = ["Ask for `status`.", "Rephrase what you want built."]
         status = "plan_error"
     if progress:

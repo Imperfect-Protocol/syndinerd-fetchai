@@ -111,10 +111,14 @@ def _build_with_coords(
 ) -> tuple[str, dict[str, Any]] | LoopResult:
     """Pick a spot from the server maps and place the building by coords.
 
-    The agent never assumes the server auto-places: a coords-less build
-    only sets a pending proposal nobody can click. Every spot the God
-    refuses moves to the next deterministic candidate (bounded); a fatal
-    God error (auth/unknown town/transport) exits immediately.
+    Spots are drawn by weighted random from the maps' heat pipeline:
+    accumulate the distance-scores (x), normalise in place by the plot's
+    mean heat (totalheat/2304), curve in place
+    y = 1/((h - MIN_HEAT)²+1) with MIN_HEAT = 0.2, then draw — invalid
+    squares carry zero weight. The agent never assumes the server
+    auto-places: a refused spot moves to the next weighted-random draw
+    (bounded); a fatal God error (auth/unknown town/transport) exits
+    immediately.
     """
     label = COMMAND_LABELS.get(kind, kind)
     try:
@@ -131,26 +135,31 @@ def _build_with_coords(
             f"building {label}: could not read the town maps ({err})",
             day=day, credits=credits)
 
-    spots = placement.candidates(kind, maps, state)
-    if not spots:
+    picker = placement.HeatPicker(kind, maps, state)
+    if not picker.cands:
+        diagnosis = placement.find_spot(kind, maps, state)
+        reason = (diagnosis or {}).get("reason") or "every placement is invalid"
         return LoopResult(
             "error", executed, warnings,
-            f"building {label}: no valid spot on the maps (every placement is invalid)",
+            f"building {label}: no valid spot on the maps ({reason})",
             day=day, credits=credits)
 
+    tried: set[tuple[int, int, int]] = set()
     last_reply = ""
     tries = 0
-    for spot in spots:
-        if tries >= MAX_COORD_TRIES:
-            break
+    for attempt in range(MAX_COORD_TRIES):
         if time.monotonic() >= deadline:
             return LoopResult(
                 "budget", executed, warnings,
                 "reply budget reached part-way; say continue",
                 day=day, credits=credits)
+        spot = picker.pick(exclude=tried, attempt=attempt)
+        if spot is None:
+            break
         tries += 1
+        tried.add((spot["i"], spot["j"], spot["rot"]))
         command = f"build {label} at {spot['x']} {spot['y']} facing {spot['facing']}"
-        emit(json.dumps({"event": "plan_try", "attempt": tries, "spot": f"{spot['x']},{spot['y']}",
+        emit(json.dumps({"event": "plan_try", "attempt": attempt + 1, "spot": f"{spot['x']},{spot['y']}",
                          "facing": spot['facing']}, ensure_ascii=False))
         try:
             res = god.command(code, command)
@@ -174,9 +183,11 @@ def _build_with_coords(
             return command, res
         last_reply = reply  # refused / pending / unexpected: next candidate
 
+    noun = "spot" if tries == 1 else "spots"
+    detail = f"Last refusal: {last_reply}" if last_reply else "the God gave no refusal detail"
     return LoopResult(
         "error", executed, warnings,
-        f"building {label}: the God refused {tries} map-chosen spot(s). Last: {last_reply}",
+        f"building {label}: the God refused all {tries} map-chosen {noun}; {detail}",
         day=day, credits=credits)
 
 

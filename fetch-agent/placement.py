@@ -27,7 +27,9 @@ spots (shore-first, row-major) and lets the God judge them.
 
 from __future__ import annotations
 
-from typing import Any
+import hashlib
+import random
+from typing import Any, Iterable
 
 SIZE = 48
 
@@ -63,6 +65,12 @@ BOATS_PER_DOCK = 4
 
 # Boat mooring reach: Chebyshev distance from the dock footprint.
 BOAT_REACH = 5
+
+# Heat factors (NO_AUTOPLACE v1.1): how strongly each feature pushes the
+# next placement's accumulated score — distance to the feature × factor.
+# Roads count as features with their own factor; every other kind is 0.5.
+HEAT_FACTORS = {"house": 1.0, "town_hall": 2.0, "market": 1.5, "road": 0.5}
+DEFAULT_HEAT_FACTOR = 0.5
 
 _INF = 10**6
 
@@ -397,3 +405,169 @@ def find_spot(
     if reasons:
         return {"reason": f"no valid spot for {kind}: {reasons[0]}"}
     return {"reason": f"no valid spot for {kind} (only {len(cands)} candidate(s))"}
+
+
+def heat_field(maps: dict[str, Any], state: dict[str, Any]) -> list[float]:
+    """Step 1 of the heat pipeline: the 48×48 accumulated score (x).
+
+    Every building contributes `distance × factor(kind)` and every road
+    tile `distance × 0.5` — Manhattan distance in tiles to the feature's
+    footprint (an axis-aligned interval per axis, so the field is exact
+    and separable) — accumulated over the whole plot. The picker then
+    normalises by the plot's mean heat (step 2) and curves it (step 3).
+    When the plot holds no buildings at all (an unfounded town), the
+    field is the distance from the plot's centre.
+
+    Computed separably: x(i, j) = Σ_f f_factor·(dx_f(i) + dy_f(j)).
+    """
+    tiles = _values(maps.get("roadsmap"))
+    buildings = list(state.get("buildings") or [])
+    col_term = [0.0] * SIZE
+    row_term = [0.0] * SIZE
+    any_feature = False
+
+    def add_interval(term: list[float], lo: int, hi: int, factor: float) -> None:
+        nonlocal any_feature
+        lo = max(0, lo)
+        hi = min(SIZE - 1, hi)
+        if lo > hi:
+            return
+        any_feature = True
+        for x in range(SIZE):
+            if x < lo:
+                term[x] += factor * (lo - x)
+            elif x > hi:
+                term[x] += factor * (x - hi)
+
+    for b in buildings:
+        rw, rh = FOOTPRINTS.get(str(b.get("kind") or ""), (1, 1))
+        rot = int(b.get("rot") or 0)
+        rw, rh = (rw, rh) if rot % 2 == 0 else (rh, rw)
+        i, j = int(b.get("i") or 0), int(b.get("j") or 0)
+        factor = HEAT_FACTORS.get(str(b.get("kind") or ""), DEFAULT_HEAT_FACTOR)
+        add_interval(col_term, i, i + rw - 1, factor)
+        add_interval(row_term, j, j + rh - 1, factor)
+    for k, t in enumerate(tiles):
+        if t == ROAD:
+            a, b_ = k % SIZE, k // SIZE
+            add_interval(col_term, a, a, HEAT_FACTORS["road"])
+            add_interval(row_term, b_, b_, HEAT_FACTORS["road"])
+    if not any_feature:
+        centre = (SIZE - 1) / 2.0
+        return [abs(k % SIZE - centre) + abs(k // SIZE - centre) for k in range(SIZE * SIZE)]
+    return [col_term[k % SIZE] + row_term[k // SIZE] for k in range(SIZE * SIZE)]
+
+
+def _pick_seed(maps: dict[str, Any], state: dict[str, Any], kind: str, attempt: int) -> int:
+    """Deterministic RNG seed from observable state: the same maps, day,
+    kind and attempt always produce the same pick, while consecutive
+    attempts (and later days/builds) walk different spots."""
+    payload = f"{maps.get('seed')}|{maps.get('day', state.get('day'))}|{kind}|{attempt}"
+    return int.from_bytes(hashlib.sha256(payload.encode("utf-8")).digest()[:8], "big")
+
+
+# The response curve's reference (NO_AUTOPLACE v1.3): a FRACTION of the
+# plot's mean accumulated heat. After mean-normalisation the field's
+# average is exactly 1.0, so MIN_HEAT = 0.2 peaks the draw at squares
+# whose accumulated score is 20% of the plot's average.
+MIN_HEAT = 0.2
+
+
+def heat_weight(x: float, min_score: float) -> float:
+    """The response curve over the mean-normalised heat score:
+    y = 1/((x - MIN_HEAT)² + 1) — weight 1 at the reference (a fixed
+    fraction of the plot's mean heat), falling off quadratically."""
+    return 1.0 / ((x - min_score) ** 2 + 1.0)
+
+
+def normalise_heat(raw: list[float]) -> tuple[list[float], float]:
+    """Step 2 of the heat pipeline: divide the accumulated field by the
+    plot's MEAN heat (totalheat / 2304), so the score is scale-free — a
+    town with more buildings no longer "heats up" the curve's reference,
+    and the field's average is exactly 1.0 whatever the density.
+    Returns (normalised field, mean_heat)."""
+    totalheat = sum(raw)
+    mean_heat = totalheat / (SIZE * SIZE)
+    if mean_heat <= 0:
+        return [0.0] * len(raw), 0.0
+    return [h / mean_heat for h in raw], mean_heat
+
+
+class HeatPicker:
+    """Weighted-random spot picker over the God-mirrored validity rules.
+
+    The heat pipeline (NO_AUTOPLACE v1.3):
+      1. accumulate each feature's distance × factor (x) — house 1, town
+         hall 2, market 1.5, roads 0.5, others 0.5; an empty plot fills
+         with the distance from the plot's centre;
+      2. normalise in place by the plot's MEAN heat (totalheat / 2304),
+         so the field's average is exactly 1.0 at any density;
+      3. curve in place, y = 1/((h - MIN_HEAT)² + 1), with MIN_HEAT a
+         fixed fraction of the mean (0.2): the draw peaks where the
+         accumulated score sits at 20% of the plot's average;
+      4. draw one square by weighted random — invalid squares (and ones
+         the God already refused) carry zero weight and are never drawn.
+
+    Randomness is seeded from observable state (town seed, day, kind,
+    attempt), so the same input always yields the same pick, while the
+    caller's refusal ladder walks different spots per attempt.
+    """
+
+    def __init__(self, kind: str, maps: dict[str, Any], state: dict[str, Any]):
+        self.kind = kind
+        self.maps = maps
+        self.state = state
+        self.cands = candidates(kind, maps, state)
+        self.raw = heat_field(maps, state)
+        # steps 2 + 3, in place: mean-normalise, then the response curve
+        normalised, self.mean_heat = normalise_heat(self.raw)
+        self.heat = [heat_weight(h, MIN_HEAT) for h in normalised]
+        self.by_tile: dict[tuple[int, int], list[dict[str, Any]]] = {}
+        for cand in self.cands:
+            self.by_tile.setdefault((cand["i"], cand["j"]), []).append(cand)
+
+    def pick(
+        self,
+        exclude: Iterable[tuple[int, int, int]] = (),
+        attempt: int = 0,
+        rng: Any | None = None,
+    ) -> dict[str, Any] | None:
+        """One weighted-random spot; excluded (i, j, rot) never drawn.
+
+        The facing is the tile's first valid rot (0..3 order) that is not
+        excluded. Returns None when every valid square is excluded."""
+        tried = {(int(i), int(j), int(r)) for i, j, r in exclude}
+        # tiles with at least one usable facing, in enumeration order
+        items: list[tuple[tuple[int, int], float, list[dict[str, Any]]]] = []
+        for (i, j), rots in self.by_tile.items():
+            usable = [c for c in rots if (c["i"], c["j"], c["rot"]) not in tried]
+            if usable:
+                items.append(((i, j), self.heat[j * SIZE + i], usable))
+        items.sort(key=lambda item: (item[0][1], item[0][0]))  # row-major
+        if not items:
+            return None
+        total = sum(w for _tile, w, _usable in items)
+        if total <= 0:
+            return None
+        if rng is None:
+            rng = random.Random(_pick_seed(self.maps, self.state, self.kind, attempt))
+        r = rng.random() * total
+        acc = 0.0
+        for _tile, w, usable in items:
+            acc += w
+            if r < acc:
+                return usable[0]
+        return items[-1][2][0]
+
+
+def pick_spot(
+    kind: str,
+    maps: dict[str, Any],
+    state: dict[str, Any],
+    exclude: Iterable[tuple[int, int, int]] = (),
+    attempt: int = 0,
+) -> dict[str, Any] | None:
+    """One weighted-random spot for `kind` (see HeatPicker). Convenience
+    wrapper that builds the picker per call; the loop should reuse a
+    HeatPicker across a step's attempts."""
+    return HeatPicker(kind, maps, state).pick(exclude, attempt)

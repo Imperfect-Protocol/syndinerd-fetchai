@@ -240,5 +240,196 @@ class FoundingPlacementTests(unittest.TestCase):
             placement.candidates("dragon", maps, founded_state())
 
 
+class HeatFieldTests(unittest.TestCase):
+    def test_heat_accumulates_building_distances_by_factor(self) -> None:
+        maps = _maps(all_grass())  # no roads
+        state = founded_state([
+            {"id": 1, "kind": "town_hall", "i": 5, "j": 5, "rot": 0},
+            {"id": 2, "kind": "house", "i": 10, "j": 10, "rot": 0},
+        ])
+        heat = placement.heat_field(maps, state)
+        # the hall is 7×3 (columns 5..11, rows 5..7), the house 3×2
+        # (columns 10..12, rows 10..11); distance to the footprint
+        self.assertEqual(heat[0], 2 * (5 + 5) + 1 * (10 + 10))     # (0,0)
+        self.assertEqual(heat[5 * placement.SIZE + 5], 1 * (5 + 5))    # inside the hall: house only
+        self.assertEqual(heat[10 * placement.SIZE + 10], 2 * 3)        # inside the house: hall rows only
+        self.assertEqual(heat[7 * placement.SIZE + 0], 2 * 5 + 1 * (10 + 3))  # hall column, no rows
+
+    def test_heat_accumulates_road_tiles_with_half_factor(self) -> None:
+        tiles = all_grass()
+        tiles[0] = placement.ROAD  # one road tile at local (0, 0), factor 0.5
+        maps = _maps(tiles)
+        state = founded_state([])  # no buildings (founded but empty town)
+        heat = placement.heat_field(maps, state)
+        self.assertEqual(heat[23 * placement.SIZE + 23], 0.5 * (23 + 23))  # (23,23)
+
+    def test_heat_empty_plot_is_distance_from_centre(self) -> None:
+        maps = _maps(all_grass())
+        heat = placement.heat_field(maps, {"founded": False, "buildings": []})
+        self.assertEqual(heat[0], 23.5 + 23.5)          # corner (0,0): farthest
+        self.assertEqual(heat[23 * placement.SIZE + 23], 1.0)  # near-centre: closest
+        self.assertEqual(heat[24 * placement.SIZE + 24], 1.0)
+
+
+class _FixedRng:
+    """A stand-in rng whose .random() always returns the given value."""
+
+    def __init__(self, value: float) -> None:
+        self.value = value
+
+    def random(self) -> float:
+        return self.value
+
+
+class HeatPickerTests(unittest.TestCase):
+    def _picker(self, tiles: list[int] | None = None, buildings: list[dict] | None = None,
+                founded: bool = True) -> placement.HeatPicker:
+        maps = _maps(tiles if tiles is not None else all_grass())
+        state = founded_state(buildings) if founded else {"founded": False, "buildings": buildings or []}
+        return placement.HeatPicker("house", maps, state)
+
+    def test_heat_weight_curve(self) -> None:
+        # y = 1/((x - MIN_HEAT)² + 1): weight 1 at the reference
+        self.assertEqual(placement.heat_weight(3.0, 3.0), 1.0)
+        self.assertEqual(placement.heat_weight(4.0, 3.0), 0.5)
+        self.assertEqual(placement.heat_weight(2.0, 3.0), 0.5)
+        self.assertEqual(placement.heat_weight(5.0, 3.0), 0.2)
+        self.assertEqual(placement.heat_weight(3.5, 3.0), 0.8)
+        self.assertEqual(placement.heat_weight(13.0, 3.0), 1.0 / 101.0)
+
+    def test_normalise_heat_mean_is_one(self) -> None:
+        maps = _maps(all_grass())
+        state = founded_state([{"id": 1, "kind": "town_hall", "i": 5, "j": 5, "rot": 0}])
+        raw = placement.heat_field(maps, state)
+        normalised, mean_heat = placement.normalise_heat(raw)
+        self.assertGreater(mean_heat, 0)
+        self.assertAlmostEqual(mean_heat, sum(raw) / (placement.SIZE * placement.SIZE), places=9)
+        # dividing by the MEAN heat: the field's average is exactly 1.0
+        self.assertAlmostEqual(sum(normalised) / (placement.SIZE * placement.SIZE), 1.0, places=9)
+        self.assertEqual(normalised[0], raw[0] / mean_heat)
+
+    def test_heat_pipeline_applied_in_place(self) -> None:
+        maps = _maps(all_grass())
+        state = founded_state([{"id": 1, "kind": "town_hall", "i": 5, "j": 5, "rot": 0}])
+        picker = placement.HeatPicker("house", maps, state)
+        normalised, _mean = placement.normalise_heat(placement.heat_field(maps, state))
+        for k in range(placement.SIZE * placement.SIZE):
+            self.assertAlmostEqual(picker.heat[k], placement.heat_weight(normalised[k], placement.MIN_HEAT))
+
+    def test_normalised_curve_shapes_the_draw(self) -> None:
+        # with mean-normalisation the values span O(1) around 1.0, so the
+        # MIN_HEAT=0.2 curve bites: near-feature squares (score ~0) weigh
+        # ~24x more than the farthest corners
+        maps = _maps(all_grass())
+        state = founded_state([{"id": 1, "kind": "town_hall", "i": 5, "j": 5, "rot": 0}])
+        raw = placement.heat_field(maps, state)
+        normalised, _mean = placement.normalise_heat(raw)
+        picker = placement.HeatPicker("house", maps, state)
+        weights = [picker.heat[c["j"] * placement.SIZE + c["i"]] for c in picker.cands]
+        self.assertGreater(max(weights) / min(weights), 5.0)
+        # the draw's peak sits at the square closest to MIN_HEAT (20% of
+        # the mean score), not at the extremes
+        best = max(picker.cands, key=lambda c: picker.heat[c["j"] * placement.SIZE + c["i"]])
+        self.assertLess(normalised[best["j"] * placement.SIZE + best["i"]], 0.5)
+
+    def test_deterministic_same_input_same_pick(self) -> None:
+        maps = _maps(coast_land())
+        state = founded_state()
+        first = placement.pick_spot("house", maps, state)
+        second = placement.pick_spot("house", maps, state)
+        self.assertEqual(first, second)
+
+    def test_attempts_walk_different_spots(self) -> None:
+        picker = self._picker()
+        seen = set()
+        for attempt in range(5):
+            spot = picker.pick(attempt=attempt)
+            self.assertIsNotNone(spot)
+            self.assertNotIn((spot["i"], spot["j"], spot["rot"]), seen)
+            seen.add((spot["i"], spot["j"], spot["rot"]))
+
+    def test_never_picks_invalid_or_excluded(self) -> None:
+        tiles = coast_land()
+        picker = placement.HeatPicker("house", _maps(tiles), founded_state())
+        tried: set[tuple[int, int, int]] = set()
+        for attempt in range(30):
+            spot = picker.pick(exclude=tried, attempt=attempt)
+            self.assertIsNotNone(spot)
+            self.assertIsNone(placement.validate(
+                "house", spot["i"], spot["j"], spot["rot"], tiles,
+                _maps(tiles)["buildingsmap"]["values"], True, []))
+            tried.add((spot["i"], spot["j"], spot["rot"]))
+
+    def test_excluded_spot_is_not_drawn_again(self) -> None:
+        picker = self._picker()
+        first = picker.pick(attempt=0)
+        second = picker.pick(exclude=[(first["i"], first["j"], first["rot"])], attempt=1)
+        self.assertNotEqual((first["i"], first["j"], first["rot"]),
+                            (second["i"], second["j"], second["rot"]))
+
+    def test_invalid_tiles_are_never_drawn(self) -> None:
+        tiles = all_grass()
+        buildings_map = [0] * (placement.SIZE * placement.SIZE)
+        buildings_map[0] = 1  # (0,0) occupied
+        picker = placement.HeatPicker("house", _maps(tiles, buildings_map), founded_state())
+        for attempt in range(10):
+            spot = picker.pick(attempt=attempt)
+            self.assertIsNotNone(spot)
+            self.assertNotEqual((spot["i"], spot["j"]), (0, 0))
+
+    def test_weighted_draw_spreads_across_the_plot(self) -> None:
+        # after Σ-normalisation the curve is a gentle bias: draws spread
+        # over the whole valid plot rather than clustering at one feature
+        tiles = all_grass()
+        buildings_map = [0] * (placement.SIZE * placement.SIZE)
+        rw, rh = placement.rotated_footprint("town_hall", 0)
+        for y in range(23, 23 + rh):
+            for x in range(23, 23 + rw):
+                buildings_map[y * placement.SIZE + x] = 1
+        hall = {"id": 1, "kind": "town_hall", "i": 23, "j": 23, "rot": 0}
+        picker = self._picker(tiles=tiles, buildings=[hall])
+        distances: list[int] = []
+        tried: set[tuple[int, int, int]] = set()
+        for attempt in range(60):
+            spot = picker.pick(exclude=tried, attempt=attempt)
+            self.assertIsNotNone(spot)
+            tried.add((spot["i"], spot["j"], spot["rot"]))
+            distances.append(min(abs(spot["i"] - x) + abs(spot["j"] - y)
+                                 for x in range(23, 23 + rw) for y in range(23, 23 + rh)))
+        self.assertGreaterEqual(sorted(distances)[len(distances) // 2], 8)
+
+    def test_founding_draw_spreads_from_the_centre(self) -> None:
+        # the empty plot's centre-distance fill is normalised too: the
+        # founding draw spreads across the plot instead of pinning one ring
+        maps = _maps(all_grass())
+        state = {"founded": False, "buildings": []}
+        picker = placement.HeatPicker("town_hall", maps, state)
+        offsets: list[float] = []
+        tried: set[tuple[int, int, int]] = set()
+        for attempt in range(20):
+            spot = picker.pick(exclude=tried, attempt=attempt)
+            self.assertIsNotNone(spot)
+            tried.add((spot["i"], spot["j"], spot["rot"]))
+            offsets.append(abs(spot["i"] - 23.5) + abs(spot["j"] - 23.5))
+        self.assertGreaterEqual(sorted(offsets)[len(offsets) // 2], 8.0)
+
+    def test_fixed_rng_drives_the_cumulative_choice(self) -> None:
+        picker = self._picker()
+        # rng=0.0 -> the first tile in enumeration order that carries weight
+        first = picker.pick(attempt=0, rng=_FixedRng(0.0))
+        # rng just under 1.0 -> the last tile
+        last = picker.pick(attempt=0, rng=_FixedRng(0.999999))
+        self.assertNotEqual((first["i"], first["j"]), (last["i"], last["j"]))
+        # and both are valid spots
+        for spot in (first, last):
+            self.assertIn((spot["i"], spot["j"], spot["rot"]),
+                          {(c["i"], c["j"], c["rot"]) for c in picker.cands})
+
+    def test_all_excluded_returns_none(self) -> None:
+        picker = self._picker()
+        everything = [(c["i"], c["j"], c["rot"]) for c in picker.cands]
+        self.assertIsNone(picker.pick(exclude=everything, attempt=0))
+
+
 if __name__ == "__main__":
     unittest.main()

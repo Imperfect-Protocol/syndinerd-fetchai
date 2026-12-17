@@ -158,6 +158,24 @@ retry/exhaustion/fatal/maps-failure/founding), `test_smoke.py` (maps-client
 bearer test, 16 total), `build-agent.sh` (ships placement.py), new
 `docs/no-autoplace-use-maps.md`.
 
+Follow-up (2026-12-17, same chapter, user-directed): heat-weighted random
+spot CHOICE. Build steps now draw from a 48×48 heat pipeline: (1)
+accumulate `distance-to-footprint × factor` per building (house 1, town
+hall 2, market 1.5, roads 0.5, others 0.5; Manhattan, separable via
+per-axis intervals; empty plot -> distance from centre); (2) normalise in
+place by the plot's MEAN heat (totalheat/2304) — the field's average is
+exactly 1.0 at any density; (3) curve in place `y = 1/((h - MIN_HEAT)² +
+1)` with MIN_HEAT = 0.2, a fixed fraction of the mean (peak where the
+score is 20% of the plot's average: near buildings ~0.96, sweet band 1.0,
+far corners ~0.18); (4) weighted-random the location (tile's first valid
+facing), zeroing invalid and already-refused squares. RNG is seeded from
+observable state (town seed, day, kind, attempt) — random-feeling but
+reproducible; the refusal ladder still walks a fresh spot per attempt
+(bounded 20). `candidates()`/`find_spot()` stay as the deterministic
+reference and the no-spot diagnostic. `test_placement.py` grew to 31
+tests (mean-normalisation, curve shaping with ratio > 5, peak-at-20%
+check, spread medians); all suites green.
+
 Verified: py_compile clean across modules; test_placement 15 OK,
 test_town_loop 15 OK, test_planner/test_simulator/test_normalise OK,
 test_smoke 16 OK (.venv). Live: `build car park at 5 6` placed (id 24,
@@ -165,3 +183,29 @@ test_smoke 16 OK (.venv). Live: `build car park at 5 6` placed (id 24,
 affordability with nothing placed (no auto-place). Follow-ups: the
 foundings-on-foreign-window limitation above; AGENT picker rot choice
 ignores the God's `chooseFacing` jitter (God still validates).
+
+## plan-failure-message
+
+- **Who:** Big Pickle (opencode)
+- **Started:** 2026-12-17
+- **Status:** Done
+- **Completed:** 2026-12-17
+- **Details:** [docs/plan-failure-message.md](docs/plan-failure-message.md)
+
+The plan-loop failure reply now states what went wrong instead of the vague
+"Sorry, unfortunately there was some issues." boilerplate: stalls reply
+"Sorry, I stopped before finishing: <explanation>", errors reply
+"Sorry, the plan could not finish: <explanation>" — with fallbacks when
+`loop.message` is empty ("the plan has no next step for the town's current
+state" / "no explanation came back from the God"). The spot-refusal summary
+reads "the God refused all N map-chosen spots; Last refusal: <reply>" (or
+"the God gave no refusal detail") instead of a dangling "Last:".
+
+Changed: `agent.py` `_run_town_plan` stalled/error text; `town_loop.py`
+`_build_with_coords` exhaustion message; `test_town_loop.py` assertions
+updated and a new test (`test_refusal_without_reply_says_so`, with a
+`refusal_reply` hook on FakeGod) covers the empty-reply case. Verified:
+py_compile clean; `test_town_loop` 16 OK; all suites green
+(test_placement/test_planner/test_simulator/test_normalise/test_smoke —
+97 tests OK). Plan file `NO_AUTOPLACE_TASKS.md` updated to the new reply
+wording.
