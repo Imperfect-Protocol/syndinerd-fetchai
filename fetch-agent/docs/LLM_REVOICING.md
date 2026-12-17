@@ -1,8 +1,7 @@
 # LLM Re-Voicing & Normalisation
 
-*Design note — no code yet. Owner: OpenCode's Big Pickle. Companion doc:
-[TOWN_PLANNER.md](./TOWN_PLANNER.md) describes the deterministic consumer of
-this layer's output.*
+*Design note. Companion doc: [TOWN_PLANNER.md](./TOWN_PLANNER.md) describes
+the deterministic consumer of this layer's output.*
 
 ## What this layer is for
 
@@ -19,77 +18,75 @@ The player should be able to write a letter:
 2. **Realising the wish** — exact, economic, ordered. This is algorithm work.
 
 This document is only about (1). The LLM's entire job here is to be a
-**parser**: it converts free-form input into a small, closed, normalised
-structure. It must never decide what to build first, never compute costs,
-never invent building kinds. The TOWN_PLANNER owns all of that.
+**parser**: it converts free-form input into a plan **expression** — a small
+s-expression graph. It must never decide scheduling beyond what the player
+wrote, never compute costs, never invent building kinds.
 
-## The normalised contract: `TownRequest`
+## The normalised contract: the plan expression
 
-The LLM emits exactly this shape (JSON):
+Three combinators capture how wishes relate:
 
-```json
-{
-  "op": "plan_town",
-  "items": [
-    { "kind": "house",    "count": 10,
-      "placement": [ { "area": "lake", "count": 5 },
-                     { "area": "hill", "count": 3 } ] },
-    { "kind": "market",   "count": 1 },
-    { "kind": "yard",     "count": 2 },
-    { "kind": "fishboat", "count": 3 },
-    { "kind": "church",   "count": 1 }
-  ],
-  "meta": { "tone": "letter", "raw_length": 214 }
-}
+- `(A then B)` — **time-dependent**: B starts only after A completes
+- `(A and B)` — **state-dependent**: all required now; which goes first is
+  decided by the rules graph, not by the prompt
+- `(A or B)` — alternatives: live state filters them; if several remain
+  possible, the planner tosses a coin, picks one, drops the other
+
+Actions:
+
+- `build_<kind>` / `(build_<kind> times N)` / `(build_<kind> times (MIN to MAX))`
+- `next_day` / `(next_day times N)` — an explicit wait at that point
+- `(unknown "text")` — a wished non-building, kept verbatim, never dropped
+
+KIND is closed: `town_hall house dock fishboat market church yard car_park`
+(`build_boat` is accepted as an alias for `build_fishboat`).
+
+Examples (as the LLM must emit them):
+
+```
+"I want 3 houses, market, dock, and boats"
+((build_house times 3) and build_market and build_dock and build_fishboat)
+
+"first a dock, then 2 markets, then 3 boats and a church"
+(build_dock then (build_market times 2) then ((build_fishboat times 3) and build_church))
+
+"no wish at all"
+nothing
 ```
 
-Field rules:
-
-- `op` — currently only `"plan_town"`. Room for later ops (`"demolish"`, …).
-- `items[].kind` — **closed vocabulary**, copied verbatim from the game's
-  `ASSETS` table: `town_hall`, `house`, `dock`, `fishboat`, `market`,
-  `church`, `yard`, `car_park`. The LLM maps synonyms
-  ("market place", "fishing boat", "harbour") onto these names.
-- `items[].count` — integer ≥ 1. "a church" → 1.
-- `items[].placement` — optional, **advisory only**. Free-text area tags the
-  player gave (`lake`, `hill`, `near road`, `waterfront`) with how many of
-  the item's count they apply to. The planner does not have to honour them
-  (the God currently auto-places); they travel with the plan so a later
-  version can.
-- Unknown wishes ("a dragon", "happiness") become
-  `{ "kind": "unknown", "count": 1, "verbatim": "happiness" }` — never
-  silently dropped. The planner answers them with an in-character refusal
-  and builds the rest.
+Placement areas ("5 at the lake") are intentionally **not** in this format —
+the God auto-places; they can be added later as `at <area>` without breaking
+the grammar. Standing wishes ("always keep two boats") are also not
+expressible yet; the planner treats the plan as one-shot.
 
 ## System prompt rules for the LLM
 
-1. Output **only** the JSON object. No prose.
-2. Map building names onto the closed vocabulary above; "boats" means
-   `fishboat`, "market place" means `market`.
-3. Split combined phrases ("5 at the lake, 3 on the hill") into
-   `placement` entries attached to the parent item.
-4. If a wish is not a building, emit `unknown` with the verbatim text.
-5. Never count anything, never sum costs, never propose an order. That is
-   the planner's job, not yours.
-6. If the message contains no buildable wish at all, emit
-   `{ "op": "chat" }` and the agent falls back to the existing
-   single-command pipeline (`status`, `build church`, …).
+1. Output ONLY the expression (or `nothing`). No prose, no fences.
+2. Scan the whole message; greetings/sign-offs/scenery are decoration.
+3. Words to numbers ("ten houses" → `times 10`, "a church" → 1).
+4. Never invent buildings, counts or timing; closed vocabulary only.
+5. `then` = player-stated order; `and` = no stated order; `or` = choice.
 
 ## Where it runs
 
-- Inside the fetch agent, in `llm_client.complete_sync` territory: one call
-  to Nebius Token Factory (`NEBIUS_MODEL_ID` from the live catalog), JSON
-  mode, short timeout well under the 15s SLA.
-- **Stub fallback** (no LLM key): a regex counter handles the simple forms
-  the game already supports (`build 3 houses and a church` → counts).
-  A letter falls through to a polite "please make it simpler" reply.
-- Failure ladder: JSON parse fail → one repair retry with the error fed
-  back → stub → structured error to the player. The agent never hangs.
+- Inside the fetch agent (`normalise.py`): one call to Nebius Token
+  Factory, temperature 0, generous `max_tokens` (reasoning models spend
+  tokens before any content appears — DeepSeek returns *empty content* if
+  the budget is too small; `openai/gpt-oss-120b` is the verified model).
+- **Stub fallback** (no LLM key): a structured "please configure" error —
+  simple commands still work through the non-plan path (`status`,
+  `build church`).
+- Failure ladder: parse fail → one repair retry with the error fed back →
+  structured error. The agent never hangs; everything stays under the 15s
+  SLA.
+- **No third-party RDF/N3 library is used**: Agentverse hosting allows only
+  a fixed import list (no rdflib), so `normalise.py` carries its own small
+  tolerant parser for the expression grammar.
 
 ## Re-voicing the answer
 
 The God's replies are exact ledgers — numbers, days, names. The same LLM
-pass may **re-voice** the planner's final report into Sonia's letter's tone,
+pass may **re-voice** the planner's final report into the player's tone,
 under two hard rules: every number, building name and day count is copied
 verbatim from the planner output, and the reply stays under the SLA. If the
 re-voice call fails, the raw plan text goes out unchanged. Dry is always

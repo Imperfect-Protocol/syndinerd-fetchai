@@ -43,7 +43,6 @@ Agent-local commands (handle before God routing): `join <0x...>`, `leave`, `whoa
 Added `fetch-agent/normalise.py` with `normalise_letter()` using the **LLM as the normaliser** (Nebius/OpenAI-compatible JSON-mode call). System prompt is minimal: it lists only the allowed normalised tokens (`op`: `plan_town|chat`; `kind`: `town_hall, house, dock, fishboat, market, church, yard, car_park, unknown`) and includes a few synonym examples (marked as examples only). LLM is responsible for translating user wording/synonyms into those tokens. Python only validates/coerces the returned JSON shape for safety (no synonym mapping/heuristic parsing). Unknown/non-token kinds become `{kind:"unknown",...,verbatim}`. Placement hints preserved as advisory entries. Timeout capped (`min(LLM_TIMEOUT_SECONDS,10)`). Failure ladder: parse/validate fail -> one repair retry (error fed back) -> structured error. If LLM not configured, returns clear `llm_not_configured` error.
 
 Verification (using `.venv`): `.venv/bin/python -m py_compile fetch-agent/normalise.py fetch-agent/test_normalise.py` ✅; `PYTHONPATH=fetch-agent .venv/bin/python fetch-agent/test_normalise.py` ✅ (11 tests); `.venv/bin/python fetch-agent/test_smoke.py` ✅ (11 tests, OK; existing ResourceWarning noise from uagents/asyncio cleanup).
-
 Follow-up: wire `normalise_letter()` into `agent.py` plan_town flow (see `town-planner-loop`); add optional re-voice that preserves numbers/names/days verbatim (default verbatim).
 
 ## town-planner-graph
@@ -80,3 +79,29 @@ py_compile clean across all 8 modules, 14 smoke tests OK, and a live
 end-to-end check against the real God — `@syndinerd join <real code>`
 returned "Paired with **Merry Shipmas** (day 93)" with the code abbreviated
 to `0x33fe...fcac`; unpaired `whoami` reports the default-town fallback.
+Follow-ups (2026-12-17, ASI:One session, same chapter):
+- Format redesigned to the **plan expression**: `(A then B)` time-dependent,
+  `(A and B)` state-dependent, `(A or B)` alternatives (state filters, coin
+  toss picks), actions `build_<kind> [times N | times (MIN to MAX)]`,
+  `next_day [times N]`, `(unknown "text")`. Precedence loosest->tightest:
+  **and, or, then** — verified against the user-endorsed GPT reading of
+  "build a house and then dock and also market or maybe 3 boats" ->
+  ((build_house then build_dock) and (build_market or (build_fishboat times 3))).
+  Explicit parens always win; precedence resolves only unparenthesised mix.
+  `max_tokens` 5000 per query. rdflib was tried and dropped: NOT on the
+  Agentverse allowed-imports list; built-in parser instead.
+- **Per-pairing token budget (20,000)**: `Binding.remaining_tokens` stored
+  in Agent Storage with the pairing; `join` starts a fresh budget
+  (`PAIRING_TOKEN_BUDGET` env), `leave` clears it. `_llm_text_call` returns
+  API usage; `normalise_letter(token_budget=...)` deducts real usage and
+  blocks an exhausted pairing BEFORE any LLM call
+  (`token_budget_exhausted`). Agent-side helpers ready for the chat wiring:
+  `pairing_budget_ledger()`, `save_pairing_budget()`,
+  `pairing_budget_exhausted()`. Verified live: join -> 20000, one real
+  normalisation -> 19063, exhausted -> blocked.
+- Live model comparison (tokens+cost): Qwen/Qwen3-30B-A3B-Instruct-2507
+  correct everywhere at ~800 tokens/call (~$0.00009, ~1s) — recommended;
+  gpt-oss-120b correct but ~1450 tokens (~$0.0006); gemma-3-27b fails mixed
+  connectives; Nemotron and GLM-5.3-Flash return empty/prose at 2000
+  max_tokens.
+- Tests: 23 normalise + 15 smoke, all OK.

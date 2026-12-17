@@ -1,5 +1,16 @@
 # Town Planner — the deterministic build scheduler
 
+*Design note — the plan format changed on 2026-12-17: the LLM now emits a
+plan **expression** (`(A then B)`, `(A and B)`, `(A or B)`, `times N`,
+`times (MIN to MAX)`, `next_day times N`) instead of the flat item list —
+see [LLM_REVOICING.md](./LLM_REVOICING.md). The algorithm below still
+applies, with the frontier read from the expression tree: `then` gates the
+next part on completion, `and` puts all parts in the frontier at once (the
+rules graph picks which leaf goes first), `or` resolves once against live
+state and a coin toss. The loop, credit gate and stall detection are
+unchanged. Counts/ranges: build the minimum, extend toward the maximum
+with leftover credits. Old RDF/N3 ontology approach was removed.*
+
 *Design note — no code yet. Owner: OpenCode's Big Pickle. Companion doc:
 [LLM_REVOICING.md](./LLM_REVOICING.md) produces this planner's input.*
 

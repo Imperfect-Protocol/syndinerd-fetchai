@@ -14,6 +14,7 @@ class Binding:
     town_name: str
     day: int
     founded: bool
+    remaining_tokens: int = 20_000
 
 
 class PairingStore:

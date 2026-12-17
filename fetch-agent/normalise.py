@@ -1,9 +1,18 @@
-"""
-Normalise free-form player letters into a TownRequest via LLM.
+"""Normalise free-form player letters into a plan expression via LLM.
 
-The LLM is the normaliser/parser. Python only validates/coerces the returned
-JSON shape for safety; it does not map synonyms or parse letters heuristically.
-The deterministic planner owns order/cost/timing.
+The player's wish becomes a small s-expression graph over three combinators:
+
+  (A then B)   time-dependent: B starts only after A completes
+  (A and B)    state-dependent: all required now; which goes first is
+               decided by the deterministic rules graph, not by the prompt
+  (A or B)     alternatives: live state filters them; if several remain
+               possible, toss a coin, pick one, drop the other
+
+Actions: (build_<kind> times N), (build_<kind> times (MIN to MAX)),
+next_day [times N], (unknown "text"). The deterministic planner
+(TOWN_PLANNER.md) walks this expression against live state and the rules
+graph, so the same set of buildings in different orders in the prompt
+yields different build sequences.
 """
 
 
@@ -18,7 +27,7 @@ from llm_client import _float_env, resolve_llm_config
 
 LOGGER = logging.getLogger("shipmas.fetch_agent.normalise")
 
-CLOSED_KINDS = (
+KINDS = (
     "town_hall",
     "house",
     "dock",
@@ -29,160 +38,238 @@ CLOSED_KINDS = (
     "car_park",
 )
 
-_WORD_NUM = {
-    "a": 1,
-    "an": 1,
-    "one": 1,
-    "two": 2,
-    "three": 3,
-    "four": 4,
-    "five": 5,
-    "six": 6,
-    "seven": 7,
-    "eight": 8,
-    "nine": 9,
-    "ten": 10,
-}
+_COMBINATOR_NODES = {"then": "seq", "and": "par", "or": "alt"}
 
-SYSTEM_PROMPT = """Normalise the user's message into JSON. Output only JSON.
+SYSTEM_PROMPT = """You are the planner-parser for SyndiNERD, a city-building game. Read the
+player's message (a command, letter, essay or poem) and output ONE plan
+expression in the exact grammar below. Output ONLY the expression — no
+prose, no markdown fences, no thinking out loud.
 
-Allowed tokens:
-- op: plan_town | chat
-- kind: town_hall | house | dock | fishboat | market | church | yard | car_park | unknown
+Grammar (precedence, loosest -> tightest: "and", then "or", then "then";
+parentheses group and override):
+  conj  := unit ("and" unit)*
+  unit  := seq ("or" seq)*
+  seq   := elem ("then" elem)*
+  elem  := action | "(" conj ")"
+  action := "build_" KIND ["times" NUM]
+          | "build_" KIND "times" "(" NUM "to" NUM ")"
+          | "next_day" ["times" NUM]
+          | "unknown" QUOTED_TEXT
+  KIND   := town_hall | house | dock | fishboat | market | church | yard | car_park
 
-Schema:
-{"op":"plan_town","items":[{"kind":"<kind>","count":<integer>,"placement":[{"area":"<text>","count":<integer>}]}],"meta":{"tone":"letter|command","raw_length":<integer>}}
-{"op":"chat"}
+Reading example: "build a house and then dock and also market or maybe 3
+boats" -> ((build_house then build_dock) and (build_market or (build_fishboat times 3)))
+— "and also" starts a new co-existing wish at the top level, "or" marks
+alternatives inside a bundle, "then" chains phases inside a bundle. When the
+player writes "and then", treat it as a time sequence: emit "then".
 
-Use only allowed tokens. Preserve requested counts and placement area words. No order, costs, totals, or timing.
+Semantics of the connectives:
+  then = TIME-dependent order; the later part starts only after the earlier
+         part is built. "a dock, then a market" -> ((build_dock) then build_market)
+  and  = STATE-dependent; all of them are required, and which goes first is
+         decided by game rules, not by the order in the message.
+         "3 houses, a market and a dock" ->
+           ((build_house times 3) and build_market and build_dock)
+  or   = alternatives; only one of the options will be built.
+  times N = how many; times (MIN to MAX) = a range the planner may fill.
+  next_day times N = explicitly wait N days at that point in the plan.
 
-Examples of synonyms (examples only; any other synonym should be treated the same way):
-"homes" -> house
-"market place" -> market
-"fishing boats" -> fishboat
+Extraction rules:
+1. Scan the WHOLE message. Greetings ("Dear Artificial God"), sign-offs
+   ("Cheers, Sonia"), feelings, weather and scenery are decoration: ignore
+   them unless they state a building wish.
+2. Counts may be digits or words ("ten houses" -> build_house times 10,
+   "a church" -> build_church). "2 or 3 boats" -> (build_boat times (2 to 3)).
+   IMPORTANT: "10 houses, 5 at the lake, 3 on the hill" is ONE wish of 10
+   houses (5+3) whose placement areas are dropped -> (build_house times 10).
+   NEVER split one wish into several items per area.
+3. If the message contains NO building wish at all, output exactly:
+   nothing
+4. A wished non-building ("a dragon", "happiness") becomes
+   (unknown "dragon") - never dropped silently.
+5. KIND is closed. Synonyms (examples only): homes -> house, market place
+   -> market, fishing boats -> fishboat, harbour -> dock, chapel -> church.
+6. Placement areas ("5 at the lake") are NOT part of this format; extract
+   counts only.
+7. Do not invent buildings, counts or timing that the player did not state.
+
+Examples:
+
+"I would like 10 houses, 1 market place, 2 yards, 3 boats, and a church."
+((build_house times 10) and build_market and (build_yard times 2) and (build_boat times 3) and build_church)
+
+"Please build me a town: first a dock, then 2 markets, then boats; and a church."
+(((build_dock) then (build_market times 2)) then (build_boat times 2) and build_church)
+
+"3 houses, a market or a yard, whatever fits"
+((build_house times 3) and (build_market or (build_yard times 1)))
 """
 
-
-REPAIR_PROMPT = """Your previous output was not valid TownRequest JSON.
+REPAIR_PROMPT = """Your previous output was not a valid plan expression.
 Error: {error}
-Return ONLY the corrected JSON object."""
+Return ONLY the corrected plan expression."""
+
+_TOKEN_RE = re.compile(r'\(|\)|"[^"]*"|[A-Za-z_][A-Za-z0-9_]*|\d+')
 
 
 def _norm_space(value: str) -> str:
     return " ".join((value or "").strip().split())
 
 
-def _coerce_count(value: Any) -> int | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value if value >= 1 else None
-    if isinstance(value, float) and value.is_integer():
-        iv = int(value)
-        return iv if iv >= 1 else None
-    if isinstance(value, str):
-        s = value.strip().lower()
-        if s.isdigit():
-            iv = int(s)
-            return iv if iv >= 1 else None
-        if s in _WORD_NUM:
-            return _WORD_NUM[s]
-    return None
+def _tokenize(text: str) -> list[str]:
+    return _TOKEN_RE.findall(text or "")
 
 
-def _clean_placement(raw: Any) -> list[dict[str, Any]] | None:
-    if not isinstance(raw, list):
-        return None
-    out: list[dict[str, Any]] = []
-    for entry in raw:
-        if not isinstance(entry, dict):
-            continue
-        area = _norm_space(str(entry.get("area") or ""))
-        if not area:
-            continue
-        count = _coerce_count(entry.get("count"))
-        item: dict[str, Any] = {"area": area}
-        if count is not None:
-            item["count"] = count
-        out.append(item)
-    return out or None
+def parse_plan_expression(text: str) -> dict[str, Any]:
+    """Parse a plan expression string into an AST.
+
+    Nodes:
+      {"t": "build", "kind": K, "count": N}            (count omitted -> 1)
+      {"t": "build", "kind": K, "min": LO, "max": HI}  range
+      {"t": "next_day", "count": N}
+      {"t": "unknown", "text": "..."}
+      {"t": "seq"|"par"|"alt", "kids": [nodes]}
+    """
+    tokens = _tokenize(text)
+    if not tokens:
+        raise ValueError("empty plan expression")
+    pos = [0]
+
+    def peek() -> str | None:
+        return tokens[pos[0]] if pos[0] < len(tokens) else None
+
+    def take() -> str:
+        token = peek()
+        if token is None:
+            raise ValueError("unexpected end of expression")
+        pos[0] += 1
+        return token
+
+    def parse_number() -> int:
+        token = take()
+        if not token.isdigit():
+            raise ValueError(f"expected a number, got {token!r}")
+        return int(token)
+    def parse_count_or_range() -> dict[str, int]:
+        if peek() == "(":
+            take()
+            low = parse_number()
+            if take() != "to":
+                raise ValueError("range must be '(MIN to MAX)'")
+            high = parse_number()
+            if take() != ")":
+                raise ValueError("range must be '(MIN to MAX)'")
+            if low < 1 or high < low:
+                raise ValueError(f"bad range {low} to {high}")
+            return {"min": low, "max": high}
+        return {"count": parse_number()}
+
+    def parse_action() -> dict[str, Any]:
+        word = take()
+        if word == "next_day":
+            node: dict[str, Any] = {"t": "next_day", "count": 1}
+            if peek() == "times":
+                take()
+                node.update(parse_count_or_range())
+            return node
+        if word == "unknown":
+            quoted = take()
+            if not (quoted.startswith('"') and quoted.endswith('"') and len(quoted) >= 3):
+                raise ValueError("unknown action needs quoted text")
+            return {"t": "unknown", "text": _norm_space(quoted[1:-1])[:120]}
+        if word.startswith("build_"):
+            kind = word[len("build_"):]
+            kind = {"boat": "fishboat"}.get(kind, kind)  # friendly alias
+            if kind not in KINDS:
+                raise ValueError(f"unknown building kind {kind!r} (allowed: {', '.join(KINDS)})")
+            node = {"t": "build", "kind": kind, "count": 1}
+            if peek() == "times":
+                take()
+                node.update(parse_count_or_range())
+            return node
+        raise ValueError(f"unexpected token {word!r}")
+
+    def parse_element() -> dict[str, Any]:
+        """One operand: either a parenthesised sub-expression or an action."""
+        if peek() == "(":
+            take()
+            node = parse_conj()  # parens reset to the loosest level
+            if take() != ")":
+                raise ValueError("expected ')'")
+            return node
+        return parse_action()
+
+    def _combine(kind: str, kids: list[dict[str, Any]]) -> dict[str, Any]:
+        if len(kids) == 1:
+            return kids[0]
+        return {"t": kind, "kids": kids}
+
+    def parse_seq() -> dict[str, Any]:
+        """Tightest level: phases in time order ("then")."""
+        kids = [parse_element()]
+        while peek() == "then":
+            take()
+            kids.append(parse_unit())
+        return _combine("seq", kids)
+
+    def parse_unit() -> dict[str, Any]:
+        """Mid level: alternatives ("or"), tighter than "and"."""
+        kids = [parse_seq()]
+        while peek() == "or":
+            take()
+            kids.append(parse_seq())
+        return _combine("alt", kids)
+
+    def parse_conj() -> dict[str, Any]:
+        """Loosest level: co-existing wishes ("and") — top of the grammar."""
+        kids = [parse_unit()]
+        while peek() == "and":
+            take()
+            kids.append(parse_unit())
+        return _combine("par", kids)
+
+    tree = parse_conj()  # "and" binds loosest, "or" tighter, "then" tightest
+    if peek() is not None:
+        raise ValueError(f"trailing tokens after expression: {peek()!r}")
+    return tree
 
 
-def _normalise_item(raw: Any) -> dict[str, Any] | None:
-    if not isinstance(raw, dict):
-        return None
-    count = _coerce_count(raw.get("count")) or 1
-    kind_raw = _norm_space(str(raw.get("kind") or ""))
-    kind = kind_raw.lower().replace("-", "_").replace(" ", "_")
-    if kind in CLOSED_KINDS:
-        item: dict[str, Any] = {"kind": kind, "count": count}
-        placement = _clean_placement(raw.get("placement"))
-        if placement:
-            item["placement"] = placement
-        return item
-
-    verbatim = _norm_space(str(raw.get("verbatim") or raw.get("name") or kind_raw or ""))
-    if not verbatim:
-        return None
-    item = {"kind": "unknown", "count": count, "verbatim": verbatim}
-    placement = _clean_placement(raw.get("placement"))
-    if placement:
-        item["placement"] = placement
-    return item
+def expr_to_string(tree: dict[str, Any]) -> str:
+    """Canonical serialisation: deterministic, same tree -> same string."""
+    kind = tree["t"]
+    if kind == "build":
+        base = f"build_{tree['kind']}"
+        if "max" in tree:
+            return f"({base} times ({tree['min']} to {tree['max']}))"
+        if tree.get("count", 1) == 1:
+            return base  # bare action: build_market, not (build_market)
+        return f"({base} times {tree['count']})"
+    if kind == "next_day":
+        if tree.get("count", 1) == 1:
+            return "next_day"
+        return f"(next_day times {tree['count']})"
+    if kind == "unknown":
+        return f'(unknown "{tree["text"]}")'
+    joiner = {"seq": " then ", "par": " and ", "alt": " or "}[kind]
+    return "(" + joiner.join(expr_to_string(kid) for kid in tree["kids"]) + ")"
 
 
-def validate_town_request(obj: Any, *, raw_length: int = 0) -> dict[str, Any]:
-    if not isinstance(obj, dict):
-        raise ValueError("TownRequest must be a JSON object")
-    op = str(obj.get("op") or "").strip().lower()
-    if op == "chat":
-        return {"op": "chat"}
-    if op != "plan_town":
-        if not isinstance(obj.get("items"), list):
-            return {"op": "chat"}
-        op = "plan_town"
-
-    raw_items = obj.get("items")
-    if not isinstance(raw_items, list):
-        raise ValueError("TownRequest.items must be a list")
-
-    items: list[dict[str, Any]] = []
-    for raw in raw_items:
-        item = _normalise_item(raw)
-        if item is not None:
-            items.append(item)
-
-    if not items:
-        return {"op": "chat"}
-
-    out: dict[str, Any] = {"op": "plan_town", "items": items}
-    meta = obj.get("meta") if isinstance(obj.get("meta"), dict) else {}
-    out["meta"] = {
-        "tone": str(meta.get("tone") or "command"),
-        "raw_length": _coerce_count(meta.get("raw_length")) or raw_length,
-    }
-    return out
+def _has_actions(tree: dict[str, Any]) -> bool:
+    if tree["t"] in ("build", "next_day", "unknown"):
+        return tree["t"] != "unknown"
+    return any(_has_actions(kid) for kid in tree["kids"])
 
 
-def _extract_json_object(text: str) -> dict[str, Any]:
-    clean = (text or "").strip()
-    if not clean:
-        raise ValueError("empty LLM response")
-    try:
-        obj = json.loads(clean)
-        if isinstance(obj, dict):
-            return obj
-    except Exception:
-        pass
-    match = re.search(r"\{.*\}", clean, re.DOTALL)
-    if match:
-        obj = json.loads(match.group(0))
-        if isinstance(obj, dict):
-            return obj
-    raise ValueError("no JSON object found")
+def validate_plan_tree(tree: dict[str, Any]) -> dict[str, Any]:
+    """Structural validation beyond the grammar: ranges sane, non-empty."""
+    if tree["t"] in ("seq", "par", "alt") and not tree.get("kids"):
+        raise ValueError("combinator with no children")
+    for kid in tree.get("kids", []):
+        validate_plan_tree(kid)
+    return tree
 
 
-def _llm_json_call(user_text: str, *, timeout_seconds: float, repair_error: str | None = None) -> str:
+def _llm_text_call(user_text: str, *, timeout_seconds: float, repair_error: str | None = None) -> str:
     cfg = resolve_llm_config()
     if not cfg["api_key"] or not cfg["model_id"]:
         raise RuntimeError("llm_not_configured")
@@ -198,8 +285,7 @@ def _llm_json_call(user_text: str, *, timeout_seconds: float, repair_error: str 
             {"role": "user", "content": user_text},
         ],
         "temperature": 0,
-        "max_tokens": 500,
-        "response_format": {"type": "json_object"},
+        "max_tokens": 5000,  # generous: reasoning models spend tokens before any content appears
     }
 
     req = urllib.request.Request(
@@ -215,33 +301,49 @@ def _llm_json_call(user_text: str, *, timeout_seconds: float, repair_error: str 
         with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        if repair_error is None and exc.code in (400, 422):
-            body.pop("response_format", None)
-            req2 = urllib.request.Request(
-                f'{cfg["base_url"]}/chat/completions',
-                data=json.dumps(body).encode("utf-8"),
-                headers={"Content-Type": "application/json", "Authorization": f'Bearer {cfg["api_key"]}'},
-                method="POST",
-            )
-            with urllib.request.urlopen(req2, timeout=timeout_seconds) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-        else:
-            raise
+        body_text = ""
+        try:
+            body_text = exc.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        raise RuntimeError(f"http_{exc.code}: {body_text[:200]}") from exc
     choices = data.get("choices") or []
     content = ""
     if choices:
         content = ((choices[0].get("message") or {}).get("content") or "").strip()
-    return content
+    usage = data.get("usage") or {}
+    return content, int(usage.get("total_tokens") or 0)
 
 
-def normalise_letter(user_text: str, *, timeout_seconds: float | None = None) -> dict[str, Any]:
-    """Return a TownRequest dict ({op:plan_town|chat,...}) or a structured error dict.
+def _strip_fences(text: str) -> str:
+    clean = (text or "").strip()
+    # some models wrap the expression in code fences or reasoning blocks
+    clean = re.sub(r"^```[a-z]*\s*|\s*```$", "", clean).strip()
+    open_tag, close_tag = chr(60) + "think" + chr(62), chr(60) + "/think" + chr(62)
+    clean = re.sub(open_tag + ".*?" + close_tag, "", clean, flags=re.DOTALL).strip()
+    return clean
 
-    Normalisation is performed by the LLM. Python only validates the JSON shape.
+
+def normalise_letter(user_text: str, *, timeout_seconds: float | None = None,
+                     token_budget: dict[str, int] | None = None) -> dict[str, Any]:
+    """Return a plan dict ({op:plan_town, plan, tree, meta}) or
+    ({op:chat}) or a structured error dict.
+
+    The LLM emits the plan expression; Python parses and validates it.
+    token_budget is an optional mutable ledger {"remaining": int}: every
+    LLM call deducts its reported usage from it, and a pairing with an
+    empty ledger gets an immediate error without any LLM call.
     """
     raw = (user_text or "").strip()
     if not raw:
         return {"op": "chat"}
+
+    if token_budget is not None and token_budget.get("remaining", 0) <= 0:
+        return {
+            "op": "error",
+            "error": "token_budget_exhausted",
+            "message": "This pairing has spent its LLM token budget. Send `leave` and `join 0x…` again to start a fresh one.",
+        }
 
     cfg = resolve_llm_config()
     if not (cfg["api_key"] and cfg["model_id"]):
@@ -256,14 +358,23 @@ def normalise_letter(user_text: str, *, timeout_seconds: float | None = None) ->
     for attempt in range(2):  # initial + one repair retry
         try:
             repair_error = None if attempt == 0 else last_error
-            system = SYSTEM_PROMPT
-            if repair_error:
-                system = SYSTEM_PROMPT + "\n\n" + REPAIR_PROMPT.format(error=repair_error[:300])
-            LOGGER.debug("Town normalise LLM prompt (attempt %s): system=%s user=%s", attempt + 1, system, raw)
-            content = _llm_json_call(raw, timeout_seconds=timeout, repair_error=repair_error)
+            LOGGER.debug("Town normalise LLM prompt (attempt %s): user=%s", attempt + 1, raw)
+            content, used_tokens = _llm_text_call(raw, timeout_seconds=timeout, repair_error=repair_error)
             LOGGER.debug("Town normalise LLM output (attempt %s): %s", attempt + 1, content)
-            obj = _extract_json_object(content)
-            return validate_town_request(obj, raw_length=len(raw))
+            if token_budget is not None:
+                token_budget["remaining"] = token_budget.get("remaining", 0) - used_tokens
+            expression = _strip_fences(content)
+            if expression.lower() == "nothing":
+                return {"op": "chat"}
+            tree = validate_plan_tree(parse_plan_expression(expression))
+            if not _has_actions(tree):
+                return {"op": "chat"}
+            return {
+                "op": "plan_town",
+                "plan": expr_to_string(tree),
+                "tree": tree,
+                "meta": {"raw_length": len(raw)},
+            }
         except Exception as exc:
             last_error = f"{type(exc).__name__}: {exc}"
             LOGGER.debug("Town normalise attempt %s failed: %s", attempt + 1, last_error)

@@ -21,6 +21,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Awaitable, Callable, Sequence
 from uuid import uuid4
@@ -34,8 +35,9 @@ except ImportError:
 
 from fetch_users_ping import track_shipmas_user
 from god_client import GodClient
-from pairing import PAIRINGS, Binding
 from llm_client import complete_sync, resolve_llm_config
+from normalise import normalise_letter
+from pairing import PAIRINGS, Binding
 
 logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(name)s: %(message)s")
 LOGGER = logging.getLogger("shipmas.fetch_agent")
@@ -229,6 +231,7 @@ def _run_join(sender: str, code: str | None) -> dict[str, Any]:
         town_name=str(res.get("playerName") or "your town"),
         day=int(res.get("day") or 0),
         founded=bool(res.get("founded")),
+        remaining_tokens=_int_env("PAIRING_TOKEN_BUDGET", 20_000),
     )
     PAIRINGS.bind(sender, binding)
     founded_hint = "" if binding.founded else " The town is not founded yet — start with `build town hall`."
@@ -304,8 +307,32 @@ def load_persisted_pairing(storage: Any, sender: str) -> None:
                 town_name=str(data.get("town_name") or "your town"),
                 day=int(data.get("day") or 0),
                 founded=bool(data.get("founded")),
+                remaining_tokens=int(data.get("remaining_tokens") or _int_env("PAIRING_TOKEN_BUDGET", 20_000)),
             ),
         )
+
+
+def pairing_budget_ledger(sender: str) -> dict[str, int] | None:
+    """A mutable ledger view over the sender's pairing budget, for
+    normalise_letter(token_budget=...). None when the sender is unpaired
+    (unpaired senders never reach the LLM: they are asked to pair)."""
+    binding = PAIRINGS.get(sender)
+    if binding is None:
+        return None
+    return {"remaining": binding.remaining_tokens}
+
+
+def save_pairing_budget(sender: str, ledger: dict[str, int]) -> None:
+    """Write the ledger back into the binding after an LLM call."""
+    binding = PAIRINGS.get(sender)
+    if binding is None:
+        return
+    PAIRINGS.bind(sender, replace(binding, remaining_tokens=max(0, ledger.get("remaining", 0))))
+
+
+def pairing_budget_exhausted(sender: str) -> bool:
+    binding = PAIRINGS.get(sender)
+    return binding is not None and binding.remaining_tokens <= 0
 
 
 def persist_pairing(storage: Any, sender: str) -> None:
@@ -321,6 +348,7 @@ def persist_pairing(storage: Any, sender: str) -> None:
                     "town_name": binding.town_name,
                     "day": binding.day,
                     "founded": binding.founded,
+                    "remaining_tokens": binding.remaining_tokens,
                 },
             )
         else:
@@ -604,7 +632,26 @@ def main() -> None:
         default=None,
         help="Run a single query locally and print the structured reply without starting uAgents.",
     )
+    parser.add_argument(
+        "--normalise-only",
+        type=str,
+        default=None,
+        help="Normalise a prompt with the LLM and print TownRequest JSON (no SyndiNERD/God calls, no telemetry).",
+    )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Enable debug logging (shows LLM normalisation prompt/output).",
+    )
     args = parser.parse_args()
+
+    if args.debug:
+        logging.getLogger().setLevel(logging.DEBUG)
+
+    if args.normalise_only is not None:
+        result = normalise_letter(args.normalise_only)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
 
     if args.local_test is not None:
         output = asyncio.run(handle_user_query(args.local_test, track_usage=False))
