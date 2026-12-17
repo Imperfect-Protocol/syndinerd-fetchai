@@ -265,3 +265,88 @@ shared (`scan_tiles`) by the deterministic reference (candidates/
 find_spot) and the picker. 37 placement tests (cold field, mean
 normalisation, curve responses, pipeline arithmetic, never-picks-
 forbidden); all suites green.
+
+Follow-up (2026-12-17, same chapter, user-directed): v1.5 THE ROLL replaces
+the weighted-random draw. The weightmap (heat - cold) inverted upside down
+is a terrain; ROLL_BALLS=10 balls drop on uniformly random squares and roll
+downhill (greedy steepest ascent on weight, 8-connected - the discrete
+gradient) to local maxima; the pick is one of the ROLL_K_BEST=3 best
+resting spots at random (seeded RNG - reproducible). The terrain under the
+balls is `-(BFS distance to the nearest drawable tile) + 0.05*jitter` off
+the drawable ground, so balls dropped in forbidden wilderness always roll
+into town (the old flat-crater attempt stalled there); refused spots become
+craters and each refusal sends the next roll elsewhere. Killed the v1.4
+clamping bug it exposed: weights stay raw (heat - cold may dip negative) -
+the cold baseline had flattened boats to zero weight everywhere; by_tile is
+now every tile with a valid facing, no weight filter. 36 placement tests
+(roll determinism/ranking/drawability, variety across attempts, cluster-at-
+ridge medians), 19 town-loop tests; all suites green; dist rebuilt.
+
+Follow-up (2026-12-17, same chapter, user-directed): COLD_WIDTH widened
+1.0 -> 4.0 — the cold halo now reaches ~4x farther from every forbidden
+area, so new builds land farther apart ("everything is too close"). The
+centre tile keeps positive weight (~0.15 vs the rim's negative); knob is
+the COLD_WIDTH constant in placement.py. Also fixed the mix fallback test
+(stub restore). 38 placement tests; all suites green; dist rebuilt.
+
+## maps-visual-debug
+
+- **Who:** Big Pickle (opencode)
+- **Started:** 2026-12-17
+- **Status:** Done
+- **Completed:** 2026-12-17
+
+User request: see the placement maps. Each build step now logs its three
+maps as `name=0x…` uint8 hex tokens at DEBUG level (hosted runners stay
+quiet) — heat (the attraction response), cold (the penalty response) and
+the combined weight map, each min-max scaled to 0..255 (`placement.
+maps_hex(picker)`, `quantise_to_uint8`). The `plan_try` event gained the
+picked LOCAL tile (`"local": "i,j"`) so the marker can be overlaid. New
+`tools/maptopng.py`: dependency-free converter (stdlib zlib/struct PNG
+writer) — takes `name=0x…` args or a pasted log line (`--line`), renders
+each 48×48 map as a grayscale PNG (bright = high) upscaled by `--scale`,
+with `--i/--j` painting the picked tile magenta. `tools/test_maptopng.py`
+(6 tests: parsing incl. log-line extraction, square-grid validation,
+marker, PNG round-trip via zlib).
+
+Usage:
+  python3 tools/maptopng.py --line "<placement maps log line>" --out /tmp/pngs --i 17 --j 23
+
+Follow-up (same chapter): the maps ride the ctx.logger channel (`emit`) so
+they land in the HOSTED agent's `avctl hosting logs` — one plain
+single-string line per build step, `name=0x…` tokens, parseable straight
+from the hosted log by the tool. Test asserts the line reaches a fake
+ctx.logger.
+
+Follow-up (same chapter, user-directed): ctx.logger is THE ONLY LOGGER —
+no module-level stderr logging anywhere. `logging.basicConfig` and every
+module LOGGER removed (agent.py, town_loop.py, normalise.py,
+fetch_users_ping.py). All diagnostics thread the passed logger: emit is a
+silent no-op when no logger is given; warnings ride ctx.logger.info as
+single strings ("warning: …"); the LLM prompt/output debug lines go
+through ctx.logger.debug; the telemetry ping's debug lines take an
+optional log. The chat handler passes ctx.logger into pairing
+persistence/rehydration, telemetry and the whole task flow. The CLI's
+--debug now wires a stdout shim (stdout, never stderr) into the CLI-only
+paths. 20 town-loop tests (incl. the maps-via-ctx.logger assertion), all
+suites green.
+
+Verified: render of a real picker's coast map produces heat/cold/weights
+PNGs with the marker on a bright ridge; all suites green; dist rebuilt.
+
+## local-run-port-conflict
+
+- **Who:** Big Pickle (opencode)
+- **Started:** 2026-12-17
+- **Status:** Done
+- **Completed:** 2026-12-17
+
+`./agent.sh run` crashed with `[Errno 48] address already in use` on port
+8001: a stale agent instance from an earlier run was still holding the
+port, so every new run flooded tracebacks. Fixed: agent.sh now stops stale
+instances of this project's agent (matched by the project's python path +
+agent.py), fails with a clear message and an `AGENT_PORT=<port>` hint when
+the port is still busy, and only then starts. Verified: clean boot
+(Almanac registered, manifest published, mailbox client up), double-run
+works; the "Event loop is closed" lines seen earlier were shutdown noise
+from the kill, not the crash.

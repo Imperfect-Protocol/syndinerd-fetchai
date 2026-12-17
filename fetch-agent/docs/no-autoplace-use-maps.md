@@ -60,17 +60,26 @@ up with the standing sorry-reply.
       HEAT_WIDTH = 1 — the draw peaks where the score sits at 20% of the
       plot's average.
    6. **Invert the cold map**: `COLD_WIDTH / (c² + COLD_WIDTH)` with
-      COLD_WIDTH = 1 — the penalty peaks ON the forbidden tiles (c = 0)
-      and decays outward: a soft repulsion halo around every illegal
-      area, so placements also keep their distance from water, roads and
+      COLD_WIDTH = 4 (user-tuned "everything is too close": a 4× wider
+      halo) — the penalty peaks ON the forbidden tiles (c = 0) and decays
+      outward: a soft repulsion field around every illegal area, so
+      placements keep their distance from water, roads, borders and
       standing buildings.
    7. **Weightmap = heat − cold**, clamped at 0, with forbidden tiles
       hard-zeroed (legality is never left to the soft field).
-   8. **Draw** one square by weighted random; the tile's first valid
-      facing (rot 0..3 order) is used. Randomness is seeded from
-      observable state (town seed, day, kind, attempt) — random-feeling
-      but reproducible, and the refusal ladder still walks a different
-      spot per attempt.
+   8. **THE ROLL** (v1.5): the weightmap, inverted upside down, is a
+      terrain — high weight is low ground. ROLL_BALLS (10) balls drop on
+      uniformly random squares and roll downhill (greedy steepest ascent
+      on weight over the 8-connected neighbourhood, the discrete
+      gradient) until each rests in a local maximum; the pick is one of
+      the ROLL_K_BEST (3) best resting spots, chosen at random. Spots the
+      God already refused become craters (the roll's slope points away
+      from them), so each refusal sends the next roll to fresh ground.
+      Everywhere the terrain under the balls is
+      `-(distance to the nearest drawable tile) + tiny jitter`, so balls
+      dropped in forbidden wilderness always roll toward the town.
+      Randomness is seeded from observable state (town seed, day, kind,
+      attempt) — random-feeling but reproducible.
 
    Shared validity scan: `scan_tiles()` (tile → the rots that fit) feeds
    both the deterministic reference (`candidates`/`find_spot`, kept for
@@ -118,3 +127,17 @@ remains the reliable path.)
 - Live end-to-end (real God): `build car park at 5 6` placed a Car Park
   (id 24, local (42,5), 300 credits); `build dock` / `build dock at 10 20`
   refused for affordability with nothing placed — no auto-place anywhere.
+
+## Seeing the maps
+
+Every build step logs its placement maps through the agent's logger
+(`ctx.logger` on hosted — they show up in `avctl hosting logs`; DEBUG
+locally) as one plain `name=0x…` uint8-token line: `heat` (the attraction response), `cold` (the penalty response)
+and `weights` (heat − cold, forbidden tiles zeroed) — each min-max scaled
+to 0..255 (bright = high). The `plan_try` event carries the picked local
+tile. Convert them into images with the dependency-free tool:
+
+```bash
+python3 tools/maptopng.py --line "<placement maps log line>"   --out /tmp/pngs --i 17 --j 23 --scale 12
+# -> /tmp/pngs/heat.png cold.png weights.png (marker = magenta tile)
+```

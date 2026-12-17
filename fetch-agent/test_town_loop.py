@@ -373,6 +373,25 @@ class AgentPlanFlowTests(unittest.TestCase):
         self.assertIn("already satisfies that wish", result["text"])
         self.assertEqual(god.commands, [])
 
+    def test_maps_logged_via_ctx_logger(self) -> None:
+        # the placement maps ride the ctx.logger channel (hosted logs) as
+        # one plain `name=0x…` line per build step
+        class FakeLog:
+            def __init__(self) -> None:
+                self.lines: list[str] = []
+
+            def info(self, message: str) -> None:
+                self.lines.append(message)
+
+        god = FakeGod(FakeGod.town())
+        log = FakeLog()
+        result = run_plan(god, "0xtest", {"t": "build", "kind": "house", "count": 1}, log=log)
+        self.assertEqual(result.status, "done")
+        maps_lines = [line for line in log.lines if line.startswith("placement maps kind=house ")]
+        self.assertEqual(len(maps_lines), 1)
+        for name in ("heat", "cold", "weights"):
+            self.assertIn(f"{name}=0x", maps_lines[0])
+
     def test_run_plan_uses_caller_provided_state(self) -> None:
         god = FakeGod(FakeGod.town())
         result = run_plan(god, "0xtest", {"t": "build", "kind": "house", "count": 1},

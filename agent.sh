@@ -24,6 +24,21 @@ case "$cmd" in
     exec "$PY" agent.py --local-test "$query"
     ;;
   run)
+    # A stale instance of this project's agent holds the port and makes
+    # every new run crash with "[Errno 48] address already in use" — stop
+    # it first, then verify the port is actually free.
+    PORT="${AGENT_PORT:-8001}"
+    STALE="$(pgrep -f "$ROOT/.venv/bin/python agent.py" 2>/dev/null || true)"
+    if [ -n "$STALE" ]; then
+      echo "Stopping stale agent instance(s): $STALE"
+      kill $STALE 2>/dev/null || true
+      sleep 1
+    fi
+    if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+      echo "Port $PORT is busy and no stale agent was found." >&2
+      echo "Pick another with AGENT_PORT=<port>, e.g.:  AGENT_PORT=8002 ./agent.sh run" >&2
+      exit 1
+    fi
     cd "$ROOT/fetch-agent"
     echo "Starting long-lived agent (Ctrl+C to stop)..."
     exec "$PY" agent.py

@@ -17,7 +17,6 @@ yields different build sequences.
 
 
 import json
-import logging
 import re
 import urllib.error
 import urllib.request
@@ -25,8 +24,6 @@ from typing import Any
 
 from llm_client import _float_env, resolve_llm_config
 from simulator import COMMAND_LABELS
-
-LOGGER = logging.getLogger("shipmas.fetch_agent.normalise")
 
 KINDS = (
     "town_hall",
@@ -422,7 +419,8 @@ def _strip_fences(text: str) -> str:
 
 
 def normalise_letter(user_text: str, *, timeout_seconds: float | None = None,
-                     token_budget: dict[str, int] | None = None) -> dict[str, Any]:
+                     token_budget: dict[str, int] | None = None,
+                     log: Any | None = None) -> dict[str, Any]:
     """Return a plan dict ({op:plan_town, plan, tree, meta}) or
     ({op:chat}) or a structured error dict.
 
@@ -455,9 +453,11 @@ def normalise_letter(user_text: str, *, timeout_seconds: float | None = None,
     for attempt in range(2):  # initial + one repair retry
         try:
             repair_error = None if attempt == 0 else last_error
-            LOGGER.debug("Town normalise LLM prompt (attempt %s): user=%s", attempt + 1, raw)
+            if log is not None:
+                log.debug(f"Town normalise LLM prompt (attempt {attempt + 1}): user={raw}")
             content, used_tokens = _llm_text_call(raw, timeout_seconds=timeout, repair_error=repair_error)
-            LOGGER.debug("Town normalise LLM output (attempt %s): %s", attempt + 1, content)
+            if log is not None:
+                log.debug(f"Town normalise LLM output (attempt {attempt + 1}): {content}")
             if token_budget is not None:
                 token_budget["remaining"] = token_budget.get("remaining", 0) - used_tokens
             expression = _strip_fences(content)
@@ -484,7 +484,8 @@ def normalise_letter(user_text: str, *, timeout_seconds: float | None = None,
             }
         except Exception as exc:
             last_error = f"{type(exc).__name__}: {exc}"
-            LOGGER.debug("Town normalise attempt %s failed: %s", attempt + 1, last_error)
+            if log is not None:
+                log.debug(f"Town normalise attempt {attempt + 1} failed: {last_error}")
 
     return {
         "op": "error",

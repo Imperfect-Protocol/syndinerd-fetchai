@@ -485,17 +485,36 @@ def _pick_seed(maps: dict[str, Any], state: dict[str, Any], kind: str, attempt: 
 # plot's mean accumulated heat. After mean-normalisation the field's
 # average is exactly 1.0, so MIN_HEAT = 0.1 peaks the draw at squares
 # whose accumulated score is 10% of the plot's average.
-MIN_HEAT = 0.1
+MIN_HEAT = 0.14
 
 
-# The response curves' constants (NO_AUTOPLACE v1.4):
+# The response curves' constants (NO_AUTOPLACE v1.4/v1.6):
 # - MIN_HEAT is a FRACTION of the plot's mean accumulated heat: after
 #   mean-normalisation the field's average is exactly 1.0, so MIN_HEAT =
 #   0.2 peaks the heat response where the score is 20% of the average.
-# - HEAT_WIDTH / COLD_WIDTH are the Lorentzian widths (the old "+1").
+# - HEAT_WIDTH / COLD_WIDTH are the Lorentzian widths. COLD_WIDTH sets how
+#   far the forbidden-area repulsion reaches: 1 decays fast (tight halo),
+#   4 spreads buildings apart (the user's "everything is too close").
 MIN_HEAT = 0.2
 HEAT_WIDTH = 1.0
-COLD_WIDTH = 1.0
+COLD_WIDTH = 4.0
+
+# The roll (NO_AUTOPLACE v1.5): the weightmap, inverted upside down, is a
+# terrain — high weight is low ground. ROLL_BALLS balls drop on uniformly
+# random squares and roll downhill (greedy steepest ascent on weight, the
+# discrete gradient) until each rests in a local maximum; the pick is one
+# of the ROLL_K_BEST best resting spots. Forbidden tiles and already-
+# refused spots are craters the balls roll away from.
+ROLL_BALLS = 10
+ROLL_K_BEST = 3
+# The wilderness slope under the balls: -(distance to the nearest
+# drawable tile) plus this jitter (in [0, SLOPE_JITTER)). Legal weights
+# never dip below -1, so a slope at distance >= 1 always sits below every
+# drawable tile and balls roll into the legal region.
+_SLOPE_JITTER = 0.05
+
+# The roll's neighbour order (8-connected); ties keep the first best.
+_ROLL_NEIGHBOURS = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
 
 
 def heat_response(h: float) -> float:
@@ -538,10 +557,63 @@ def cold_field(forbidden: set[tuple[int, int]]) -> tuple[list[float], float]:
     return field, sum(field)
 
 
-class HeatPicker:
-    """Weighted-random spot picker over the God-mirrored validity rules.
+def _jitter(i: int, j: int) -> float:
+    """Deterministic tie-break flavour in [0, 1) — the same hashableJitter
+    shape the God uses — so the roll's slope never plateaus."""
+    h = (i * 374761393 + j * 668265263) & 0xFFFFFFFF
+    h = ((h ^ (h >> 13)) * 1274126177) & 0xFFFFFFFF
+    return ((h ^ (h >> 16)) & 0xFFFFFFFF) / 4294967296.0
 
-    The placement pipeline (NO_AUTOPLACE v1.4):
+
+def _distance_to(sources: set[tuple[int, int]]) -> list[int]:
+    """4-connected BFS distance field from the given tiles (SIZE² when
+    unreachable)."""
+    from collections import deque
+
+    dist = [SIZE * SIZE] * (SIZE * SIZE)
+    queue: deque[tuple[int, int]] = deque()
+    for i, j in sources:
+        dist[j * SIZE + i] = 0
+        queue.append((i, j))
+    while queue:
+        i, j = queue.popleft()
+        d = dist[j * SIZE + i] + 1
+        for di, dj in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            ni, nj = i + di, j + dj
+            if 0 <= ni < SIZE and 0 <= nj < SIZE and dist[nj * SIZE + ni] > d:
+                dist[nj * SIZE + ni] = d
+                queue.append((ni, nj))
+    return dist
+
+
+def quantise_to_uint8(values: list[float]) -> bytes:
+    """Min-max scale a float field into 0..255 bytes (for visual logs)."""
+    if not values:
+        return b""
+    lo, hi = min(values), max(values)
+    if hi <= lo:
+        return bytes(len(values))
+    span = hi - lo
+    return bytes(round(255 * (v - lo) / span) for v in values)
+
+
+def maps_hex(picker: "HeatPicker") -> str:
+    """The picker's three maps as `name=0x…` uint8 hex tokens, for visual
+    debugging (see tools/maptopng.py): the heat response, the cold
+    response and the combined weight map — each min-max scaled to 0..255
+    (bright = high)."""
+    parts = [
+        "heat=0x" + quantise_to_uint8(picker.heat).hex(),
+        "cold=0x" + quantise_to_uint8(picker.cold).hex(),
+        "weights=0x" + quantise_to_uint8(picker.weights).hex(),
+    ]
+    return " ".join(parts)
+
+
+class HeatPicker:
+    """Spot picker over the God-mirrored validity rules.
+
+    The placement pipeline (NO_AUTOPLACE v1.5):
       1. accumulate each feature's distance × factor into the heat map
          (house 1, town hall 2, market 1.5, roads 0.5, others 0.5); an
          empty plot fills with the distance from the plot's centre;
@@ -549,15 +621,15 @@ class HeatPicker:
          tile (a tile no facing of this kind may occupy);
       3. normalise the heat map by the plot's mean heat (total/2304);
       4. normalise the cold map by its own mean;
-      5. invert the heat map: HEAT_WIDTH / ((h - MIN_HEAT)² + HEAT_WIDTH)
-         — the draw peaks where the score sits at MIN_HEAT (0.2 of the
-         plot's average);
-      6. invert the cold map: COLD_WIDTH / (c² + COLD_WIDTH) — the penalty
-         peaks on the forbidden tiles themselves and decays outward;
-      7. weightmap = heat - cold, clamped at 0, with forbidden tiles
-         hard-zeroed (legality is never left to the soft field);
-      8. draw one square by weighted random — the tile's first valid
-         facing is used.
+      5. invert the heat map: HEAT_WIDTH / ((h - MIN_HEAT)² + HEAT_WIDTH);
+      6. invert the cold map: COLD_WIDTH / (c² + COLD_WIDTH);
+      7. weightmap = heat - cold, clamped at 0, forbidden tiles zeroed;
+      8. THE 50-50 MIX (v1.6): even attempts roll the terrain (v1.5),
+         odd attempts draw one square from the weightmap as a weighted
+         distribution (v1.4); whichever comes up empty, the other covers.
+         Excluded spots are filtered/cratered in both. Randomness is
+         seeded from observable state (town seed, day, kind, attempt) —
+         random-feeling but reproducible.
 
     Randomness is seeded from observable state (town seed, day, kind,
     attempt), so the same input always yields the same pick, while the
@@ -584,14 +656,15 @@ class HeatPicker:
         self.heat = [heat_response(h) for h in normalised]
         self.cold = [cold_response(c) for c in cold_norm] if self.total_cold > 0 \
             else [0.0] * (SIZE * SIZE)
-        # step 7: weightmap = heat - cold, clamped at 0; forbidden zeroed
-        self.weights = [max(0.0, self.heat[k] - self.cold[k]) for k in range(SIZE * SIZE)]
+        # step 7: weightmap = heat - cold (the terrain; may dip below zero —
+        # the roll treats those as slopes, not flats). Forbidden tiles are
+        # zeroed in the observable map and become craters in the roll.
+        self.weights = [self.heat[k] - self.cold[k] for k in range(SIZE * SIZE)]
         for i, j in self.forbidden:
             self.weights[j * SIZE + i] = 0.0
-        # step 8's draw domain: tiles with weight and a valid facing
+        # step 8's roll domain: every tile with a valid facing
         self.by_tile: dict[tuple[int, int], tuple[int, ...]] = {
-            tile: rots for tile, rots in self.fit.items()
-            if rots and self.weights[tile[1] * SIZE + tile[0]] > 0
+            tile: rots for tile, rots in self.fit.items() if rots
         }
 
     def pick(
@@ -600,32 +673,112 @@ class HeatPicker:
         attempt: int = 0,
         rng: Any | None = None,
     ) -> dict[str, Any] | None:
-        """One weighted-random spot (step 8); excluded (i, j, rot) never
-        drawn. The facing is the tile's first valid rot (0..3 order) that
-        is not excluded. Returns None when every drawable square is
-        excluded."""
-        tried = {(int(i), int(j), int(r)) for i, j, r in exclude}
-        # tiles with at least one usable facing, in enumeration order
-        items: list[tuple[tuple[int, int], float, list[int]]] = []
-        for (i, j), rots in self.by_tile.items():
-            usable = [rot for rot in rots if (i, j, rot) not in tried]
-            if usable:
-                items.append(((i, j), self.weights[j * SIZE + i], usable))
-        items.sort(key=lambda item: (item[0][1], item[0][0]))  # row-major
-        if not items:
-            return None
-        total = sum(w for _tile, w, _usable in items)
-        if total <= 0:
-            return None
+        """One spot via the 50-50 mix (v1.6): even attempts roll (v1.5),
+        odd attempts draw from the weightmap (v1.4). Whichever technique
+        comes up empty, the other covers; None means nothing drawable
+        remains at all."""
         if rng is None:
             rng = random.Random(_pick_seed(self.maps, self.state, self.kind, attempt))
-        r = rng.random() * total
+        tried = frozenset((int(i), int(j), int(r)) for i, j, r in exclude)
+        primary, secondary = (self.roll_spots, self.draw_spots) if attempt % 2 == 0 \
+            else (self.draw_spots, self.roll_spots)
+        for technique in (primary, secondary):
+            spots = technique(rng, tried=tried)
+            if spots:
+                return spots[rng.randrange(len(spots))]
+        return None
+
+    def roll_spots(
+        self,
+        rng: Any,
+        tried: frozenset[tuple[int, int, int]] = frozenset(),
+    ) -> list[dict[str, Any]]:
+        """The roll (v1.5): drop ROLL_BALLS balls on uniformly random
+        squares and roll each to a local maximum of the weightmap (the
+        discrete gradient: move to the best 8-connected neighbour while it
+        weighs more). Resting spots are deduped and ranked best-first;
+        only drawable tiles (legal facing, not excluded) are returned, at
+        most ROLL_K_BEST.
+
+        The terrain under the balls: the weightmap on drawable tiles;
+        everywhere else a slope of `-(distance to the nearest drawable
+        tile) plus a tiny deterministic jitter` — legal weights always
+        sit above the slope, so balls dropped in forbidden wilderness
+        roll toward the town instead of stalling."""
+        drawable = {
+            (i, j) for (i, j), rots in self.by_tile.items()
+            if any((i, j, rot) not in tried for rot in rots)
+        }
+        if not drawable:
+            return []
+        dist = _distance_to(drawable)
+        terrain = list(self.weights)
+        for k in range(SIZE * SIZE):
+            i, j = k % SIZE, k // SIZE
+            if (i, j) not in drawable:
+                terrain[k] = -float(dist[k]) + _SLOPE_JITTER * _jitter(i, j)
+        resting: dict[tuple[int, int], float] = {}
+        for _ in range(ROLL_BALLS):
+            k = rng.randrange(SIZE * SIZE)
+            i, j = k % SIZE, k // SIZE
+            w = terrain[j * SIZE + i]
+            while True:
+                best_i, best_j, best_w = i, j, w
+                for di, dj in _ROLL_NEIGHBOURS:
+                    ni, nj = i + di, j + dj
+                    if not (0 <= ni < SIZE and 0 <= nj < SIZE):
+                        continue
+                    nw = terrain[nj * SIZE + ni]
+                    if nw > best_w:
+                        best_i, best_j, best_w = ni, nj, nw
+                if (best_i, best_j) == (i, j):
+                    break  # local maximum reached
+                i, j, w = best_i, best_j, best_w
+            if w > resting.get((i, j), -1e18):
+                resting[(i, j)] = w
+        ranked = sorted(resting.items(), key=lambda kv: (-kv[1], kv[0][1], kv[0][0]))
+        spots: list[dict[str, Any]] = []
+        for (i, j), _w in ranked:
+            if (i, j) not in drawable:
+                continue  # rested on a slope plateau (rare with the jitter)
+            rots = [rot for rot in self.by_tile[(i, j)] if (i, j, rot) not in tried]
+            spots.append(self._spot(i, j, rots[0]))
+            if len(spots) >= ROLL_K_BEST:
+                break
+        return spots
+
+    def draw_spots(
+        self,
+        rng: Any,
+        tried: frozenset[tuple[int, int, int]] = frozenset(),
+    ) -> list[dict[str, Any]]:
+        """The weighted draw (v1.4): one spot sampled from the weightmap
+        as a distribution (weights clamped at 0 — all-negative landscapes
+        draw nothing and the roll covers instead). Excluded (i, j, rot)
+        never drawn."""
+        items: list[tuple[tuple[int, int], float, int]] = []
+        for (i, j), rots in self.by_tile.items():
+            usable = [rot for rot in rots if (i, j, rot) not in tried]
+            if not usable:
+                continue
+            w = self.weights[j * SIZE + i]
+            if w <= 0:
+                continue
+            items.append(((i, j), w, usable[0]))
+        if not items:
+            return []
+        items.sort(key=lambda item: (item[0][1], item[0][0]))  # row-major
+        r = rng.random() * sum(w for _tile, w, _rot in items)
         acc = 0.0
-        for (i, j), w, usable in items:
+        for (i, j), w, rot in items:
             acc += w
             if r < acc:
-                return self._spot(i, j, usable[0])
-        return self._spot(*items[-1][0], items[-1][2][0])
+                return [self._spot(i, j, rot)]
+        return [self._spot(*items[-1][0], items[-1][2])]
+
+    def _spot(self, i: int, j: int, rot: int) -> dict[str, Any]:
+        x, y = god_coords(i, j, self.kind, rot)
+        return {"i": i, "j": j, "rot": rot, "x": x, "y": y, "facing": FACING[rot % 4]}
 
     def _spot(self, i: int, j: int, rot: int) -> dict[str, Any]:
         x, y = god_coords(i, j, self.kind, rot)

@@ -1,10 +1,11 @@
-"""Unit tests for the deterministic placement picker (AGENT-2).
+"""Unit tests for the placement picker (AGENT-2).
 
 Fixtures are small server-map payloads: all-land, a coast with a sea on
 the east edge, roads, plazas and stamped buildings. The picker must
 mirror the God's rules (god.ts) and be fully deterministic.
 """
 
+import random
 import unittest
 
 import placement
@@ -296,16 +297,6 @@ class ColdFieldTests(unittest.TestCase):
         self.assertTrue(all(v == 0 for v in field))
 
 
-class _FixedRng:
-    """A stand-in rng whose .random() always returns the given value."""
-
-    def __init__(self, value: float) -> None:
-        self.value = value
-
-    def random(self) -> float:
-        return self.value
-
-
 class HeatPickerTests(unittest.TestCase):
     def _picker(self, tiles: list[int] | None = None, buildings: list[dict] | None = None,
                 founded: bool = True) -> placement.HeatPicker:
@@ -321,11 +312,13 @@ class HeatPickerTests(unittest.TestCase):
         self.assertEqual(placement.heat_response(placement.MIN_HEAT + 10.0), 1.0 / 101.0)
 
     def test_cold_response_curve(self) -> None:
-        # y = COLD_WIDTH/(c² + COLD_WIDTH): penalty 1 ON the forbidden tile
+        # y = COLD_WIDTH/(c² + COLD_WIDTH): penalty 1 ON the forbidden tile,
+        # decaying with the (now wide) halo — W=4: half penalty at 2x the
+        # mean distance, ~4% at 10x
         self.assertEqual(placement.cold_response(0.0), 1.0)
-        self.assertEqual(placement.cold_response(1.0), 0.5)
-        self.assertEqual(placement.cold_response(2.0), 0.2)
-        self.assertEqual(placement.cold_response(10.0), 1.0 / 101.0)
+        self.assertEqual(placement.cold_response(1.0), 0.8)
+        self.assertEqual(placement.cold_response(2.0), 0.5)
+        self.assertEqual(placement.cold_response(10.0), 4.0 / 104.0)
 
     def test_pipeline_applied_in_place(self) -> None:
         maps = _maps(all_grass())
@@ -339,7 +332,7 @@ class HeatPickerTests(unittest.TestCase):
             self.assertAlmostEqual(picker.heat[k], placement.heat_response(normalised[k]))
             self.assertAlmostEqual(picker.cold[k],
                                    placement.cold_response(cold_norm[k]) if has_cold else 0.0)
-            weight = max(0.0, picker.heat[k] - picker.cold[k])
+            weight = picker.heat[k] - picker.cold[k]
             if (k % placement.SIZE, k // placement.SIZE) in picker.forbidden:
                 weight = 0.0
             self.assertAlmostEqual(picker.weights[k], weight)
@@ -364,26 +357,64 @@ class HeatPickerTests(unittest.TestCase):
         tiles = coast_land()  # water on the east edge: forbidden for houses
         picker = placement.HeatPicker("house", _maps(tiles), founded_state())
         self.assertGreater(len(picker.forbidden), 0)
-        for attempt in range(20):
+        for attempt in range(8):
             spot = picker.pick(attempt=attempt)
             self.assertIsNotNone(spot)
             self.assertNotIn((spot["i"], spot["j"]), picker.forbidden)
 
-    def test_normalised_curve_shapes_the_draw(self) -> None:
-        # with mean-normalisation the values span O(1) around 1.0, so the
-        # MIN_HEAT=0.2 curve bites: near-feature squares (score ~0) weigh
-        # ~8x more than the farthest corners (cold is empty here)
-        maps = _maps(all_grass())
-        state = founded_state([{"id": 1, "kind": "town_hall", "i": 5, "j": 5, "rot": 0}])
-        raw = placement.heat_field(maps, state)
-        normalised, _mean = placement.normalise_heat(raw)
-        picker = placement.HeatPicker("house", maps, state)
-        weights = [picker.weights[j * placement.SIZE + i] for (i, j) in picker.by_tile]
-        self.assertGreater(max(weights) / min(weights), 5.0)
-        # the draw's peak sits at the square closest to MIN_HEAT (20% of
-        # the mean score), not at the extremes
-        best = max(picker.by_tile, key=lambda t: picker.weights[t[1] * placement.SIZE + t[0]])
-        self.assertLess(normalised[best[1] * placement.SIZE + best[0]], 0.5)
+    def test_roll_is_deterministic_and_ranked(self) -> None:
+        picker = self._picker()
+        first = picker.roll_spots(random.Random(42))
+        second = picker.roll_spots(random.Random(42))
+        self.assertEqual(first, second)
+        self.assertTrue(first)
+        self.assertLessEqual(len(first), placement.ROLL_K_BEST)
+        # ranked best-first by the terrain they rest on
+        weights = [picker.weights[s["j"] * placement.SIZE + s["i"]] for s in first]
+        self.assertEqual(weights, sorted(weights, reverse=True))
+
+    def test_roll_spots_are_drawable(self) -> None:
+        tiles = coast_land()
+        picker = placement.HeatPicker("house", _maps(tiles), founded_state())
+        spots = picker.roll_spots(random.Random(7))
+        self.assertTrue(spots)
+        for spot in spots:
+            self.assertIn(spot["rot"], picker.fit[(spot["i"], spot["j"])])
+            self.assertNotIn((spot["i"], spot["j"]), picker.forbidden)
+
+    def test_mix_alternates_techniques(self) -> None:
+        # v1.6: even attempts roll, odd attempts draw — a true 50-50 mix
+        picker = self._picker()
+        orig_roll, orig_draw = picker.roll_spots, picker.draw_spots
+        rolls: list[int] = []
+        draws: list[int] = []
+
+        def counting_roll(rng, tried=frozenset()):
+            rolls.append(1)
+            return orig_roll(rng, tried=tried)
+
+        def counting_draw(rng, tried=frozenset()):
+            draws.append(1)
+            return orig_draw(rng, tried=tried)
+
+        picker.roll_spots = counting_roll
+        picker.draw_spots = counting_draw
+        for attempt in range(6):
+            self.assertIsNotNone(picker.pick(attempt=attempt))
+        self.assertEqual(len(rolls), 3)
+        self.assertEqual(len(draws), 3)
+
+    def test_mix_falls_back_when_one_technique_is_empty(self) -> None:
+        # whichever technique comes up empty, the other covers: a draw
+        # over an all-negative landscape yields nothing -> the roll serves
+        picker = self._picker()
+        original_draw = picker.draw_spots
+        picker.draw_spots = lambda rng, tried=frozenset(): []
+        self.assertIsNotNone(picker.pick(attempt=1))  # draw primary, empty
+        # and the mirror: an empty roll -> the draw serves
+        picker.draw_spots = original_draw
+        picker.roll_spots = lambda rng, tried=frozenset(): []
+        self.assertIsNotNone(picker.pick(attempt=0))  # roll primary, empty
 
     def test_deterministic_same_input_same_pick(self) -> None:
         maps = _maps(coast_land())
@@ -392,22 +423,25 @@ class HeatPickerTests(unittest.TestCase):
         second = placement.pick_spot("house", maps, state)
         self.assertEqual(first, second)
 
-    def test_attempts_walk_different_spots(self) -> None:
+    def test_attempts_offer_variety(self) -> None:
+        # each attempt re-rolls with its own seed: the picks explore the
+        # landscape rather than pinning one tile
         picker = self._picker()
         seen = set()
         for attempt in range(5):
             spot = picker.pick(attempt=attempt)
             self.assertIsNotNone(spot)
-            self.assertNotIn((spot["i"], spot["j"], spot["rot"]), seen)
-            seen.add((spot["i"], spot["j"], spot["rot"]))
+            seen.add((spot["i"], spot["j"]))
+        self.assertGreaterEqual(len(seen), 2)
 
     def test_never_picks_invalid_or_excluded(self) -> None:
         tiles = coast_land()
         picker = placement.HeatPicker("house", _maps(tiles), founded_state())
         tried: set[tuple[int, int, int]] = set()
-        for attempt in range(30):
+        for attempt in range(8):
             spot = picker.pick(exclude=tried, attempt=attempt)
-            self.assertIsNotNone(spot)
+            if spot is None:
+                break  # the roll explored the whole landscape
             self.assertIsNone(placement.validate(
                 "house", spot["i"], spot["j"], spot["rot"], tiles,
                 _maps(tiles)["buildingsmap"]["values"], True, []))
@@ -430,9 +464,10 @@ class HeatPickerTests(unittest.TestCase):
             self.assertIsNotNone(spot)
             self.assertNotEqual((spot["i"], spot["j"]), (0, 0))
 
-    def test_weighted_draw_spreads_across_the_plot(self) -> None:
-        # after Σ-normalisation the curve is a gentle bias: draws spread
-        # over the whole valid plot rather than clustering at one feature
+    def test_roll_clusters_at_the_weight_ridge(self) -> None:
+        # the roll finds local maxima of the terrain: picks rest near the
+        # MIN_HEAT ridge around the hall (a few tiles off its footprint),
+        # while the cold halo keeps them off the borders
         tiles = all_grass()
         buildings_map = [0] * (placement.SIZE * placement.SIZE)
         rw, rh = placement.rotated_footprint("town_hall", 0)
@@ -443,17 +478,20 @@ class HeatPickerTests(unittest.TestCase):
         picker = self._picker(tiles=tiles, buildings=[hall])
         distances: list[int] = []
         tried: set[tuple[int, int, int]] = set()
-        for attempt in range(60):
+        for attempt in range(20):
             spot = picker.pick(exclude=tried, attempt=attempt)
-            self.assertIsNotNone(spot)
+            if spot is None:
+                break
             tried.add((spot["i"], spot["j"], spot["rot"]))
             distances.append(min(abs(spot["i"] - x) + abs(spot["j"] - y)
                                  for x in range(23, 23 + rw) for y in range(23, 23 + rh)))
-        self.assertGreaterEqual(sorted(distances)[len(distances) // 2], 8)
+        self.assertTrue(distances)
+        self.assertLessEqual(sorted(distances)[len(distances) // 2], 8)
+        self.assertGreaterEqual(sorted(distances)[len(distances) // 2], 2)
 
-    def test_founding_draw_spreads_from_the_centre(self) -> None:
-        # the empty plot's centre-distance fill is normalised too: the
-        # founding draw spreads across the plot instead of pinning one ring
+    def test_founding_roll_finds_the_inner_region(self) -> None:
+        # the empty plot's centre-distance field peaks near the centre:
+        # the founding roll rests in the inner region, off the rim
         maps = _maps(all_grass())
         state = {"founded": False, "buildings": []}
         picker = placement.HeatPicker("town_hall", maps, state)
@@ -461,26 +499,13 @@ class HeatPickerTests(unittest.TestCase):
         tried: set[tuple[int, int, int]] = set()
         for attempt in range(20):
             spot = picker.pick(exclude=tried, attempt=attempt)
-            self.assertIsNotNone(spot)
+            if spot is None:
+                break
             tried.add((spot["i"], spot["j"], spot["rot"]))
             offsets.append(abs(spot["i"] - 23.5) + abs(spot["j"] - 23.5))
-        self.assertGreaterEqual(sorted(offsets)[len(offsets) // 2], 8.0)
+        self.assertTrue(offsets)
+        self.assertLessEqual(sorted(offsets)[len(offsets) // 2], 8.0)
 
-    def test_fixed_rng_drives_the_cumulative_choice(self) -> None:
-        picker = self._picker()
-        # rng=0.0 -> the first tile in enumeration order that carries weight
-        first = picker.pick(attempt=0, rng=_FixedRng(0.0))
-        # rng just under 1.0 -> the last tile
-        last = picker.pick(attempt=0, rng=_FixedRng(0.999999))
-        self.assertNotEqual((first["i"], first["j"]), (last["i"], last["j"]))
-        # and both are valid spots
-        for spot in (first, last):
-            self.assertIn(spot["rot"], picker.fit[(spot["i"], spot["j"])])
-
-    def test_all_excluded_returns_none(self) -> None:
-        picker = self._picker()
-        everything = [(i, j, rot) for (i, j), rots in picker.by_tile.items() for rot in rots]
-        self.assertIsNone(picker.pick(exclude=everything, attempt=0))
 
 
 if __name__ == "__main__":

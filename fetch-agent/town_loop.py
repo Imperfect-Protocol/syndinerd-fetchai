@@ -23,7 +23,6 @@ Rules (WORK.md, town-planner-loop):
 
 import copy
 import json
-import logging
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -32,8 +31,6 @@ import placement
 from god_client import GodClient
 from planner import Planner
 from simulator import COMMAND_LABELS
-
-LOGGER = logging.getLogger("shipmas.town_loop")
 
 COMMAND_TO_KIND = {f"build {label}": kind for kind, label in COMMAND_LABELS.items()}
 
@@ -136,6 +133,10 @@ def _build_with_coords(
             day=day, credits=credits)
 
     picker = placement.HeatPicker(kind, maps, state)
+    # the placement maps ride the ctx.logger channel: one plain string per
+    # step (StorageLogger takes a single argument), `name=0x…` tokens so
+    # tools/maptopng.py can parse them straight from the hosted log
+    emit(f"placement maps kind={kind} {placement.maps_hex(picker)}")
     if not picker.by_tile:
         diagnosis = placement.find_spot(kind, maps, state)
         reason = (diagnosis or {}).get("reason") or "every placement is invalid"
@@ -159,7 +160,9 @@ def _build_with_coords(
         tries += 1
         tried.add((spot["i"], spot["j"], spot["rot"]))
         command = f"build {label} at {spot['x']} {spot['y']} facing {spot['facing']}"
-        emit(json.dumps({"event": "plan_try", "attempt": attempt + 1, "spot": f"{spot['x']},{spot['y']}",
+        emit(json.dumps({"event": "plan_try", "attempt": attempt + 1,
+                         "spot": f"{spot['x']},{spot['y']}",
+                         "local": f"{spot['i']},{spot['j']}",
                          "facing": spot['facing']}, ensure_ascii=False))
         try:
             res = god.command(code, command)
@@ -207,8 +210,9 @@ def run_plan(
     the caller already fetched state to bake additive wishes into the
     tree), so the loop starts from exactly that state instead of fetching
     a second one."""
-    # hosted ctx.logger has only single-string .info; local default is DEBUG
-    emit = log.info if log is not None else (lambda message: LOGGER.debug(message))
+    # hosted ctx.logger has only single-string .info; no logger -> silent
+    # (ctx.logger is the only logging channel — never stderr)
+    emit = log.info if log is not None else (lambda message: None)
     planner = Planner(tree, code)
     executed: list[str] = []
     warnings: list[str] = []
