@@ -136,7 +136,7 @@ def _build_with_coords(
             day=day, credits=credits)
 
     picker = placement.HeatPicker(kind, maps, state)
-    if not picker.cands:
+    if not picker.by_tile:
         diagnosis = placement.find_spot(kind, maps, state)
         reason = (diagnosis or {}).get("reason") or "every placement is invalid"
         return LoopResult(

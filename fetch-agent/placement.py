@@ -303,6 +303,25 @@ def _rots(kind: str) -> tuple[int, ...]:
     return (0,) if kind == "fishboat" else (0, 1, 2, 3)
 
 
+def scan_tiles(kind: str, maps: dict[str, Any], state: dict[str, Any]) -> dict[tuple[int, int], tuple[int, ...]]:
+    """One validity scan: tile -> the rots that would fit there (empty
+    tuple = the tile is forbidden for this kind). Shared by the
+    deterministic reference (candidates) and the weighted picker."""
+    tiles = _values(maps.get("roadsmap"))
+    buildings_map = _values(maps.get("buildingsmap"))
+    buildings = list(state.get("buildings") or [])
+    founded = bool(state.get("founded"))
+    bodies: dict[Any, set[int]] = {}
+    fit: dict[tuple[int, int], tuple[int, ...]] = {}
+    for j in range(SIZE):
+        for i in range(SIZE):
+            fit[(i, j)] = tuple(
+                rot for rot in _rots(kind)
+                if validate(kind, i, j, rot, tiles, buildings_map, founded, buildings, bodies) is None
+            )
+    return fit
+
+
 def candidates(kind: str, maps: dict[str, Any], state: dict[str, Any]) -> list[dict[str, Any]]:
     """Every valid (i, j, rot) for `kind`, ordered best-first.
 
@@ -312,22 +331,18 @@ def candidates(kind: str, maps: dict[str, Any], state: dict[str, Any]) -> list[d
     prefer the nearest serving dock. Enumeration order (row-major, rot
     0..3) breaks ties.
     """
+    fit = scan_tiles(kind, maps, state)
     tiles = _values(maps.get("roadsmap"))
-    buildings_map = _values(maps.get("buildingsmap"))
     buildings = list(state.get("buildings") or [])
     founded = bool(state.get("founded"))
     bodies: dict[Any, set[int]] = {}
     roads_present = any(t == ROAD for t in tiles)
     road_dt = _chebyshev_dt(tiles) if roads_present else None
 
-    rots: tuple[int, ...] = (0,) if kind == "fishboat" else (0, 1, 2, 3)
     found: list[tuple[tuple[int, ...], dict[str, Any]]] = []
     for j in range(SIZE):
         for i in range(SIZE):
-            for rot in _rots(kind):
-                reason = validate(kind, i, j, rot, tiles, buildings_map, founded, buildings, bodies)
-                if reason is not None:
-                    continue
+            for rot in fit.get((i, j), ()):
                 x, y = god_coords(i, j, kind, rot)
                 if kind == "fishboat":
                     served = _serving_dock(i, j, tiles, buildings, bodies)
@@ -473,40 +488,76 @@ def _pick_seed(maps: dict[str, Any], state: dict[str, Any], kind: str, attempt: 
 MIN_HEAT = 0.1
 
 
-def heat_weight(x: float, min_score: float) -> float:
-    """The response curve over the mean-normalised heat score:
-    y = 1/((x - MIN_HEAT)² + 1) — weight 1 at the reference (a fixed
-    fraction of the plot's mean heat), falling off quadratically."""
-    return 1.0 / ((x - min_score) ** 2 + 1.0)
+# The response curves' constants (NO_AUTOPLACE v1.4):
+# - MIN_HEAT is a FRACTION of the plot's mean accumulated heat: after
+#   mean-normalisation the field's average is exactly 1.0, so MIN_HEAT =
+#   0.2 peaks the heat response where the score is 20% of the average.
+# - HEAT_WIDTH / COLD_WIDTH are the Lorentzian widths (the old "+1").
+MIN_HEAT = 0.2
+HEAT_WIDTH = 1.0
+COLD_WIDTH = 1.0
+
+
+def heat_response(h: float) -> float:
+    """Step 5: invert the normalised heat map —
+    HEAT_WIDTH / ((h - MIN_HEAT)² + HEAT_WIDTH)."""
+    return HEAT_WIDTH / ((h - MIN_HEAT) ** 2 + HEAT_WIDTH)
+
+
+def cold_response(c: float) -> float:
+    """Step 6: invert the normalised cold map —
+    COLD_WIDTH / (c² + COLD_WIDTH); the penalty peaks ON the forbidden
+    tiles (c = 0) and decays outward."""
+    return COLD_WIDTH / (c * c + COLD_WIDTH)
+
+
+def mean_normalise(raw: list[float]) -> tuple[list[float], float]:
+    """Divide a field by its mean (total / SIZE²); zeros when empty."""
+    total = sum(raw)
+    mean = total / (SIZE * SIZE)
+    if mean <= 0:
+        return [0.0] * len(raw), 0.0
+    return [h / mean for h in raw], mean
 
 
 def normalise_heat(raw: list[float]) -> tuple[list[float], float]:
-    """Step 2 of the heat pipeline: divide the accumulated field by the
-    plot's MEAN heat (totalheat / 2304), so the score is scale-free — a
-    town with more buildings no longer "heats up" the curve's reference,
-    and the field's average is exactly 1.0 whatever the density.
-    Returns (normalised field, mean_heat)."""
-    totalheat = sum(raw)
-    mean_heat = totalheat / (SIZE * SIZE)
-    if mean_heat <= 0:
-        return [0.0] * len(raw), 0.0
-    return [h / mean_heat for h in raw], mean_heat
+    """Step 3 for the heat field (kept as the tested public name)."""
+    return mean_normalise(raw)
+
+
+def cold_field(forbidden: set[tuple[int, int]]) -> tuple[list[float], float]:
+    """Step 2: the cold map — accumulated distance (factor 1) from every
+    forbidden tile, with the field's total tracked for normalisation."""
+    col = [0.0] * SIZE
+    row = [0.0] * SIZE
+    for i, j in forbidden:
+        for x in range(SIZE):
+            col[x] += abs(x - i)
+            row[x] += abs(x - j)
+    field = [col[k % SIZE] + row[k // SIZE] for k in range(SIZE * SIZE)]
+    return field, sum(field)
 
 
 class HeatPicker:
     """Weighted-random spot picker over the God-mirrored validity rules.
 
-    The heat pipeline (NO_AUTOPLACE v1.3):
-      1. accumulate each feature's distance × factor (x) — house 1, town
-         hall 2, market 1.5, roads 0.5, others 0.5; an empty plot fills
-         with the distance from the plot's centre;
-      2. normalise in place by the plot's MEAN heat (totalheat / 2304),
-         so the field's average is exactly 1.0 at any density;
-      3. curve in place, y = 1/((h - MIN_HEAT)² + 1), with MIN_HEAT a
-         fixed fraction of the mean (0.2): the draw peaks where the
-         accumulated score sits at 20% of the plot's average;
-      4. draw one square by weighted random — invalid squares (and ones
-         the God already refused) carry zero weight and are never drawn.
+    The placement pipeline (NO_AUTOPLACE v1.4):
+      1. accumulate each feature's distance × factor into the heat map
+         (house 1, town hall 2, market 1.5, roads 0.5, others 0.5); an
+         empty plot fills with the distance from the plot's centre;
+      2. accumulate the cold map: distance (factor 1) from every FORBIDDEN
+         tile (a tile no facing of this kind may occupy);
+      3. normalise the heat map by the plot's mean heat (total/2304);
+      4. normalise the cold map by its own mean;
+      5. invert the heat map: HEAT_WIDTH / ((h - MIN_HEAT)² + HEAT_WIDTH)
+         — the draw peaks where the score sits at MIN_HEAT (0.2 of the
+         plot's average);
+      6. invert the cold map: COLD_WIDTH / (c² + COLD_WIDTH) — the penalty
+         peaks on the forbidden tiles themselves and decays outward;
+      7. weightmap = heat - cold, clamped at 0, with forbidden tiles
+         hard-zeroed (legality is never left to the soft field);
+      8. draw one square by weighted random — the tile's first valid
+         facing is used.
 
     Randomness is seeded from observable state (town seed, day, kind,
     attempt), so the same input always yields the same pick, while the
@@ -517,14 +568,31 @@ class HeatPicker:
         self.kind = kind
         self.maps = maps
         self.state = state
-        self.cands = candidates(kind, maps, state)
+        self.fit = scan_tiles(kind, maps, state)
+        self.forbidden = frozenset(t for t, rots in self.fit.items() if not rots)
+        # steps 1 + 3: accumulated heat, mean-normalised
         self.raw = heat_field(maps, state)
-        # steps 2 + 3, in place: mean-normalise, then the response curve
-        normalised, self.mean_heat = normalise_heat(self.raw)
-        self.heat = [heat_weight(h, MIN_HEAT) for h in normalised]
-        self.by_tile: dict[tuple[int, int], list[dict[str, Any]]] = {}
-        for cand in self.cands:
-            self.by_tile.setdefault((cand["i"], cand["j"]), []).append(cand)
+        normalised, self.mean_heat = mean_normalise(self.raw)
+        # steps 2 + 4: the cold field, mean-normalised (none when the plot
+        # has no forbidden tiles at all)
+        cold_raw, self.total_cold = cold_field(self.forbidden)
+        if self.total_cold > 0:
+            cold_norm, _mean_cold = mean_normalise(cold_raw)
+        else:
+            cold_norm = [0.0] * (SIZE * SIZE)
+        # steps 5 + 6: the response curves
+        self.heat = [heat_response(h) for h in normalised]
+        self.cold = [cold_response(c) for c in cold_norm] if self.total_cold > 0 \
+            else [0.0] * (SIZE * SIZE)
+        # step 7: weightmap = heat - cold, clamped at 0; forbidden zeroed
+        self.weights = [max(0.0, self.heat[k] - self.cold[k]) for k in range(SIZE * SIZE)]
+        for i, j in self.forbidden:
+            self.weights[j * SIZE + i] = 0.0
+        # step 8's draw domain: tiles with weight and a valid facing
+        self.by_tile: dict[tuple[int, int], tuple[int, ...]] = {
+            tile: rots for tile, rots in self.fit.items()
+            if rots and self.weights[tile[1] * SIZE + tile[0]] > 0
+        }
 
     def pick(
         self,
@@ -532,17 +600,17 @@ class HeatPicker:
         attempt: int = 0,
         rng: Any | None = None,
     ) -> dict[str, Any] | None:
-        """One weighted-random spot; excluded (i, j, rot) never drawn.
-
-        The facing is the tile's first valid rot (0..3 order) that is not
-        excluded. Returns None when every valid square is excluded."""
+        """One weighted-random spot (step 8); excluded (i, j, rot) never
+        drawn. The facing is the tile's first valid rot (0..3 order) that
+        is not excluded. Returns None when every drawable square is
+        excluded."""
         tried = {(int(i), int(j), int(r)) for i, j, r in exclude}
         # tiles with at least one usable facing, in enumeration order
-        items: list[tuple[tuple[int, int], float, list[dict[str, Any]]]] = []
+        items: list[tuple[tuple[int, int], float, list[int]]] = []
         for (i, j), rots in self.by_tile.items():
-            usable = [c for c in rots if (c["i"], c["j"], c["rot"]) not in tried]
+            usable = [rot for rot in rots if (i, j, rot) not in tried]
             if usable:
-                items.append(((i, j), self.heat[j * SIZE + i], usable))
+                items.append(((i, j), self.weights[j * SIZE + i], usable))
         items.sort(key=lambda item: (item[0][1], item[0][0]))  # row-major
         if not items:
             return None
@@ -553,11 +621,15 @@ class HeatPicker:
             rng = random.Random(_pick_seed(self.maps, self.state, self.kind, attempt))
         r = rng.random() * total
         acc = 0.0
-        for _tile, w, usable in items:
+        for (i, j), w, usable in items:
             acc += w
             if r < acc:
-                return usable[0]
-        return items[-1][2][0]
+                return self._spot(i, j, usable[0])
+        return self._spot(*items[-1][0], items[-1][2][0])
+
+    def _spot(self, i: int, j: int, rot: int) -> dict[str, Any]:
+        x, y = god_coords(i, j, self.kind, rot)
+        return {"i": i, "j": j, "rot": rot, "x": x, "y": y, "facing": FACING[rot % 4]}
 
 
 def pick_spot(

@@ -271,6 +271,31 @@ class HeatFieldTests(unittest.TestCase):
         self.assertEqual(heat[24 * placement.SIZE + 24], 1.0)
 
 
+class ColdFieldTests(unittest.TestCase):
+    def test_cold_field_is_distance_from_forbidden_tiles(self) -> None:
+        field, total = placement.cold_field({(2, 3)})
+        self.assertEqual(field[0], abs(0 - 2) + abs(0 - 3))          # (0,0) -> (2,3)
+        self.assertEqual(field[3 * placement.SIZE + 2], 0.0)         # on the forbidden tile
+        self.assertAlmostEqual(total, sum(field))
+
+    def test_cold_field_accumulates_all_forbidden_tiles(self) -> None:
+        field, _total = placement.cold_field({(0, 0), (4, 4)})
+        self.assertEqual(field[0], 0 + abs(0 - 4) + abs(0 - 4))      # own 0 + other 8
+        self.assertEqual(field[2 * placement.SIZE + 2], 4 + 4)       # midpoint
+
+    def test_cold_normalised_by_mean(self) -> None:
+        field, total = placement.cold_field({(2, 3)})
+        self.assertGreater(total, 0)
+        normalised, mean = placement.mean_normalise(field)
+        self.assertAlmostEqual(mean, total / (placement.SIZE * placement.SIZE), places=9)
+        self.assertAlmostEqual(sum(normalised) / (placement.SIZE * placement.SIZE), 1.0, places=9)
+
+    def test_no_forbidden_tiles_means_no_cold(self) -> None:
+        field, total = placement.cold_field(set())
+        self.assertEqual(total, 0)
+        self.assertTrue(all(v == 0 for v in field))
+
+
 class _FixedRng:
     """A stand-in rng whose .random() always returns the given value."""
 
@@ -288,49 +313,77 @@ class HeatPickerTests(unittest.TestCase):
         state = founded_state(buildings) if founded else {"founded": False, "buildings": buildings or []}
         return placement.HeatPicker("house", maps, state)
 
-    def test_heat_weight_curve(self) -> None:
-        # y = 1/((x - MIN_HEAT)² + 1): weight 1 at the reference
-        self.assertEqual(placement.heat_weight(3.0, 3.0), 1.0)
-        self.assertEqual(placement.heat_weight(4.0, 3.0), 0.5)
-        self.assertEqual(placement.heat_weight(2.0, 3.0), 0.5)
-        self.assertEqual(placement.heat_weight(5.0, 3.0), 0.2)
-        self.assertEqual(placement.heat_weight(3.5, 3.0), 0.8)
-        self.assertEqual(placement.heat_weight(13.0, 3.0), 1.0 / 101.0)
+    def test_heat_response_curve(self) -> None:
+        # y = HEAT_WIDTH/((h - MIN_HEAT)² + HEAT_WIDTH): weight 1 at the reference
+        self.assertEqual(placement.heat_response(placement.MIN_HEAT), 1.0)
+        self.assertEqual(placement.heat_response(placement.MIN_HEAT + 1.0), 0.5)
+        self.assertEqual(placement.heat_response(placement.MIN_HEAT - 1.0), 0.5)
+        self.assertEqual(placement.heat_response(placement.MIN_HEAT + 10.0), 1.0 / 101.0)
 
-    def test_normalise_heat_mean_is_one(self) -> None:
-        maps = _maps(all_grass())
-        state = founded_state([{"id": 1, "kind": "town_hall", "i": 5, "j": 5, "rot": 0}])
-        raw = placement.heat_field(maps, state)
-        normalised, mean_heat = placement.normalise_heat(raw)
-        self.assertGreater(mean_heat, 0)
-        self.assertAlmostEqual(mean_heat, sum(raw) / (placement.SIZE * placement.SIZE), places=9)
-        # dividing by the MEAN heat: the field's average is exactly 1.0
-        self.assertAlmostEqual(sum(normalised) / (placement.SIZE * placement.SIZE), 1.0, places=9)
-        self.assertEqual(normalised[0], raw[0] / mean_heat)
+    def test_cold_response_curve(self) -> None:
+        # y = COLD_WIDTH/(c² + COLD_WIDTH): penalty 1 ON the forbidden tile
+        self.assertEqual(placement.cold_response(0.0), 1.0)
+        self.assertEqual(placement.cold_response(1.0), 0.5)
+        self.assertEqual(placement.cold_response(2.0), 0.2)
+        self.assertEqual(placement.cold_response(10.0), 1.0 / 101.0)
 
-    def test_heat_pipeline_applied_in_place(self) -> None:
+    def test_pipeline_applied_in_place(self) -> None:
         maps = _maps(all_grass())
         state = founded_state([{"id": 1, "kind": "town_hall", "i": 5, "j": 5, "rot": 0}])
         picker = placement.HeatPicker("house", maps, state)
-        normalised, _mean = placement.normalise_heat(placement.heat_field(maps, state))
+        normalised, _mean = placement.mean_normalise(placement.heat_field(maps, state))
+        cold_raw, _total = placement.cold_field(picker.forbidden)
+        cold_norm, _mean_cold = placement.mean_normalise(cold_raw)
+        has_cold = picker.total_cold > 0
         for k in range(placement.SIZE * placement.SIZE):
-            self.assertAlmostEqual(picker.heat[k], placement.heat_weight(normalised[k], placement.MIN_HEAT))
+            self.assertAlmostEqual(picker.heat[k], placement.heat_response(normalised[k]))
+            self.assertAlmostEqual(picker.cold[k],
+                                   placement.cold_response(cold_norm[k]) if has_cold else 0.0)
+            weight = max(0.0, picker.heat[k] - picker.cold[k])
+            if (k % placement.SIZE, k // placement.SIZE) in picker.forbidden:
+                weight = 0.0
+            self.assertAlmostEqual(picker.weights[k], weight)
+
+    def test_cold_penalises_near_forbidden_tiles(self) -> None:
+        # one occupied tile at the plot corner: houses are forbidden there
+        # (and there only for this 3×2 footprint's anchor set) — the cold
+        # halo lowers the weights around it but never below zero on legal
+        # ground, and the forbidden tiles themselves carry zero weight.
+        tiles = all_grass()
+        buildings_map = [0] * (placement.SIZE * placement.SIZE)
+        buildings_map[0] = 1  # (0,0) occupied
+        picker = placement.HeatPicker("house", _maps(tiles, buildings_map), founded_state())
+        self.assertGreater(picker.total_cold, 0)
+        self.assertEqual(picker.weights[0], 0.0)  # forbidden: hard zero
+        for attempt in range(10):
+            spot = picker.pick(attempt=attempt)
+            self.assertIsNotNone(spot)
+            self.assertNotEqual((spot["i"], spot["j"]), (0, 0))
+
+    def test_draw_never_picks_forbidden_tiles(self) -> None:
+        tiles = coast_land()  # water on the east edge: forbidden for houses
+        picker = placement.HeatPicker("house", _maps(tiles), founded_state())
+        self.assertGreater(len(picker.forbidden), 0)
+        for attempt in range(20):
+            spot = picker.pick(attempt=attempt)
+            self.assertIsNotNone(spot)
+            self.assertNotIn((spot["i"], spot["j"]), picker.forbidden)
 
     def test_normalised_curve_shapes_the_draw(self) -> None:
         # with mean-normalisation the values span O(1) around 1.0, so the
         # MIN_HEAT=0.2 curve bites: near-feature squares (score ~0) weigh
-        # ~24x more than the farthest corners
+        # ~8x more than the farthest corners (cold is empty here)
         maps = _maps(all_grass())
         state = founded_state([{"id": 1, "kind": "town_hall", "i": 5, "j": 5, "rot": 0}])
         raw = placement.heat_field(maps, state)
         normalised, _mean = placement.normalise_heat(raw)
         picker = placement.HeatPicker("house", maps, state)
-        weights = [picker.heat[c["j"] * placement.SIZE + c["i"]] for c in picker.cands]
+        weights = [picker.weights[j * placement.SIZE + i] for (i, j) in picker.by_tile]
         self.assertGreater(max(weights) / min(weights), 5.0)
         # the draw's peak sits at the square closest to MIN_HEAT (20% of
         # the mean score), not at the extremes
-        best = max(picker.cands, key=lambda c: picker.heat[c["j"] * placement.SIZE + c["i"]])
-        self.assertLess(normalised[best["j"] * placement.SIZE + best["i"]], 0.5)
+        best = max(picker.by_tile, key=lambda t: picker.weights[t[1] * placement.SIZE + t[0]])
+        self.assertLess(normalised[best[1] * placement.SIZE + best[0]], 0.5)
 
     def test_deterministic_same_input_same_pick(self) -> None:
         maps = _maps(coast_land())
@@ -422,12 +475,11 @@ class HeatPickerTests(unittest.TestCase):
         self.assertNotEqual((first["i"], first["j"]), (last["i"], last["j"]))
         # and both are valid spots
         for spot in (first, last):
-            self.assertIn((spot["i"], spot["j"], spot["rot"]),
-                          {(c["i"], c["j"], c["rot"]) for c in picker.cands})
+            self.assertIn(spot["rot"], picker.fit[(spot["i"], spot["j"])])
 
     def test_all_excluded_returns_none(self) -> None:
         picker = self._picker()
-        everything = [(c["i"], c["j"], c["rot"]) for c in picker.cands]
+        everything = [(i, j, rot) for (i, j), rots in picker.by_tile.items() for rot in rots]
         self.assertIsNone(picker.pick(exclude=everything, attempt=0))
 
 

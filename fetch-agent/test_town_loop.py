@@ -352,8 +352,9 @@ class AgentPlanFlowTests(unittest.TestCase):
         self.assertEqual(placed, 6)  # 3 existing + 3 new
 
     def test_total_wish_still_rejects_when_already_satisfied(self) -> None:
-        # a town SPEC (totals semantics, e.g. a letter) is satisfied by the
-        # existing 3 houses — the "already satisfies" reply stays correct
+        # a town SPEC (totals semantics, e.g. "my town should have 3
+        # houses") is satisfied by the existing 3 houses — the "already
+        # satisfies" reply stays correct for explicit totals intents
         import agent
         god = FakeGod(FakeGod.town(buildings=[
             {"kind": "town_hall", "complete": True, "id": 1, "i": 20, "j": 20, "rot": 0},
@@ -361,10 +362,10 @@ class AgentPlanFlowTests(unittest.TestCase):
             {"kind": "house", "complete": True},
         ]))
         tree = {"t": "build", "kind": "house", "count": 3}
-        originals = self._patch(god, tree)  # no intent: totals (the letter default)
+        originals = self._patch(god, tree, meta={"intent": "total"})
         self._bind("user-total")
         try:
-            result = agent.run_god_task("I would like my town to have 3 houses", sender="user-total")
+            result = agent.run_god_task("my town should have 3 houses", sender="user-total")
         finally:
             agent.GOD, agent.normalise_letter = originals
             agent.PAIRINGS.unbind("user-total")

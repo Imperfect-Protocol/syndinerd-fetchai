@@ -43,28 +43,43 @@ up with the standing sorry-reply.
 - **AGENT-2 v1.1 — heat-weighted random picking** (user-directed change:
   buildings were clumping; the deterministic road-proximity scorer is
   replaced for SPOT CHOICE while the validity rules stay):
-  1. **Accumulate** a 48×48 heat score (x): every building adds
-     `distance-to-footprint × factor(kind)` (Manhattan, exact via
-     per-axis intervals) — house 1, town hall 2, market 1.5, roads 0.5,
-     everything else 0.5 — accumulated over the whole plot. With no
-     buildings at all the field is the distance from the plot's centre.
-  2. **Normalise in place**: `heatmap[i,j] /= (totalheat / 2304)` — the
-     field is divided by its MEAN heat, so the average is exactly 1.0 at
-     any density and the curve's reference is density-independent.
-  3. **Curve in place**: `y = 1/((heatmap[i,j] - MIN_HEAT)² + 1)` with
-     **MIN_HEAT = 0.2** — a fixed fraction of the mean. The draw peaks
-     where the accumulated score sits at 20% of the plot's average: near
-     buildings (score ~0) weight ≈ 0.96, the sweet-spot band ≈ 1.0, the
-     far corners (score ~2.3× mean) ≈ 0.18.
-  4. **Draw**: invalid squares (and squares already refused by the God)
-     are zeroed; a weighted-random draw over the remaining tiles picks
-     the location, and the tile's first valid facing (rot 0..3 order) is
-     used. Randomness is seeded from observable state (town seed, day,
-     kind, attempt) — random-feeling but reproducible, and the refusal
-     ladder still walks a different spot per attempt.
+   1. **Accumulate** a 48×48 heat score (x): every building adds
+      `distance-to-footprint × factor(kind)` (Manhattan, exact via
+      per-axis intervals) — house 1, town hall 2, market 1.5, roads 0.5,
+      everything else 0.5 — accumulated over the whole plot. With no
+      buildings at all the field is the distance from the plot's centre.
+   2. **Accumulate the cold map**: distance (factor 1) from every
+      FORBIDDEN tile — a tile no facing of this kind may occupy (water,
+      occupied, roads/concrete, unreachable corners). No forbidden tiles
+      ⇒ no cold at all.
+   3. **Normalise the heat map** by the plot's mean heat
+      (`total_heat / 2304`) — the average is exactly 1.0 at any density.
+   4. **Normalise the cold map** by its own mean.
+   5. **Invert the heat map**: `HEAT_WIDTH / ((h - MIN_HEAT)² +
+      HEAT_WIDTH)` with MIN_HEAT = 0.2 (a fraction of the mean) and
+      HEAT_WIDTH = 1 — the draw peaks where the score sits at 20% of the
+      plot's average.
+   6. **Invert the cold map**: `COLD_WIDTH / (c² + COLD_WIDTH)` with
+      COLD_WIDTH = 1 — the penalty peaks ON the forbidden tiles (c = 0)
+      and decays outward: a soft repulsion halo around every illegal
+      area, so placements also keep their distance from water, roads and
+      standing buildings.
+   7. **Weightmap = heat − cold**, clamped at 0, with forbidden tiles
+      hard-zeroed (legality is never left to the soft field).
+   8. **Draw** one square by weighted random; the tile's first valid
+      facing (rot 0..3 order) is used. Randomness is seeded from
+      observable state (town seed, day, kind, attempt) — random-feeling
+      but reproducible, and the refusal ladder still walks a different
+      spot per attempt.
+
+   Shared validity scan: `scan_tiles()` (tile → the rots that fit) feeds
+   both the deterministic reference (`candidates`/`find_spot`, kept for
+   the no-spot diagnostics) and the picker, so the legality rules live in
+   one place.
 - **AGENT-3 — `town_loop.py` coords flow**: every build step fetches the
-  maps once, runs the heat pipeline (accumulate → normalise → curve), and
-  draws `build <label> at X Y facing F` by weighted random. A God refusal
+  maps once, runs the placement pipeline (accumulate heat → cold map →
+  normalise both → invert both → weightmap → draw), and issues
+  `build <label> at X Y facing F`. A God refusal
   (reply without `effects.placed`, or a non-fatal error) moves to the
   next draw — at most `MAX_COORD_TRIES = 20` per step, each draw excluding
   everything tried. Fatal errors (auth/unknown town/transport, unreadable

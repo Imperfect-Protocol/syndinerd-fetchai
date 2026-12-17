@@ -10,4 +10,5 @@ dist/
 .DS_Store
 data/*.json
 private_keys.json
+agent*_data.json
 

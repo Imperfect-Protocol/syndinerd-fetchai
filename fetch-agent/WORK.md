@@ -253,3 +253,15 @@ immutability), test_town_loop 22 OK (additive wish builds 3 MORE and the
 town ends with 6 houses; totals wish still replies "already satisfies";
 run_plan state-param call-count assertions), smoke 16 OK, planner/
 simulator/placement OK. dist/ rebuilt.
+
+v1.4 added the COLD MAP: a distance field (factor 1) over the
+forbidden tiles (a tile no facing of the kind may occupy), mean-normalised
+like the heat and inverted with COLD_WIDTH/(c²+COLD_WIDTH) (penalty peaks
+ON forbidden tiles, decaying outward). The draw uses weightmap =
+heat_curve − cold_curve, clamped at 0, with forbidden tiles hard-zeroed —
+a soft repulsion halo that keeps placements away from water, roads and
+standing buildings, on top of the hard legality. The validity scan is
+shared (`scan_tiles`) by the deterministic reference (candidates/
+find_spot) and the picker. 37 placement tests (cold field, mean
+normalisation, curve responses, pipeline arithmetic, never-picks-
+forbidden); all suites green.
