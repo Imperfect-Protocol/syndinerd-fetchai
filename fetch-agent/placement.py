@@ -28,6 +28,7 @@ spots (shore-first, row-major) and lets the God judge them.
 from __future__ import annotations
 
 import hashlib
+import math
 import random
 from pathlib import Path
 from typing import Any, Iterable
@@ -70,8 +71,6 @@ BOAT_REACH = 5
 # Heat factors (NO_AUTOPLACE v1.1): how strongly each feature pushes the
 # next placement's accumulated score — distance to the feature × factor.
 # Roads count as features with their own factor; every other kind is 0.5.
-HEAT_FACTORS = {"house": 1.0, "town_hall": 2.0, "market": 1.5, "road": 0.5}
-DEFAULT_HEAT_FACTOR = 0.5
 
 _INF = 10**6
 
@@ -423,57 +422,6 @@ def find_spot(
     return {"reason": f"no valid spot for {kind} (only {len(cands)} candidate(s))"}
 
 
-def heat_field(maps: dict[str, Any], state: dict[str, Any]) -> list[float]:
-    """Step 1 of the heat pipeline: the 48×48 accumulated score (x).
-
-    Every building contributes `distance × factor(kind)` and every road
-    tile `distance × 0.5` — Manhattan distance in tiles to the feature's
-    footprint (an axis-aligned interval per axis, so the field is exact
-    and separable) — accumulated over the whole plot. The picker then
-    normalises by the plot's mean heat (step 2) and curves it (step 3).
-    When the plot holds no buildings at all (an unfounded town), the
-    field is the distance from the plot's centre.
-
-    Computed separably: x(i, j) = Σ_f f_factor·(dx_f(i) + dy_f(j)).
-    """
-    tiles = _values(maps.get("roadsmap"))
-    buildings = list(state.get("buildings") or [])
-    col_term = [0.0] * SIZE
-    row_term = [0.0] * SIZE
-    any_feature = False
-
-    def add_interval(term: list[float], lo: int, hi: int, factor: float) -> None:
-        nonlocal any_feature
-        lo = max(0, lo)
-        hi = min(SIZE - 1, hi)
-        if lo > hi:
-            return
-        any_feature = True
-        for x in range(SIZE):
-            if x < lo:
-                term[x] += factor * (lo - x)
-            elif x > hi:
-                term[x] += factor * (x - hi)
-
-    for b in buildings:
-        rw, rh = FOOTPRINTS.get(str(b.get("kind") or ""), (1, 1))
-        rot = int(b.get("rot") or 0)
-        rw, rh = (rw, rh) if rot % 2 == 0 else (rh, rw)
-        i, j = int(b.get("i") or 0), int(b.get("j") or 0)
-        factor = HEAT_FACTORS.get(str(b.get("kind") or ""), DEFAULT_HEAT_FACTOR)
-        add_interval(col_term, i, i + rw - 1, factor)
-        add_interval(row_term, j, j + rh - 1, factor)
-    for k, t in enumerate(tiles):
-        if t == ROAD:
-            a, b_ = k % SIZE, k // SIZE
-            add_interval(col_term, a, a, HEAT_FACTORS["road"])
-            add_interval(row_term, b_, b_, HEAT_FACTORS["road"])
-    if not any_feature:
-        centre = (SIZE - 1) / 2.0
-        return [abs(k % SIZE - centre) + abs(k // SIZE - centre) for k in range(SIZE * SIZE)]
-    return [col_term[k % SIZE] + row_term[k // SIZE] for k in range(SIZE * SIZE)]
-
-
 def _pick_seed(maps: dict[str, Any], state: dict[str, Any], kind: str, attempt: int) -> int:
     """Deterministic RNG seed from observable state: the same maps, day,
     kind and attempt always produce the same pick, while consecutive
@@ -482,80 +430,155 @@ def _pick_seed(maps: dict[str, Any], state: dict[str, Any], kind: str, attempt: 
     return int.from_bytes(hashlib.sha256(payload.encode("utf-8")).digest()[:8], "big")
 
 
-# The response curve's reference (NO_AUTOPLACE v1.3): a FRACTION of the
-# plot's mean accumulated heat. After mean-normalisation the field's
-# average is exactly 1.0, so MIN_HEAT = 0.1 peaks the draw at squares
-# whose accumulated score is 10% of the plot's average.
-MIN_HEAT = 0.14
+# The spatial heat/cold map constants (the specified pipeline).
+MAP_SIZE = 48
+MAX_RADIUS = 8
+NO_FEATURE_DISTANCE = 49
+
+HEAT_K = 8.0
+HEAT_LOG_SIGMA = 0.5
+COLD_GAUSSIAN_SIGMA = 8.0
+MERGE_SENSITIVITY = 8.0
 
 
-# The response curves' constants (NO_AUTOPLACE v1.4/v1.6):
-# - MIN_HEAT is a FRACTION of the plot's mean accumulated heat: after
-#   mean-normalisation the field's average is exactly 1.0, so MIN_HEAT =
-#   0.2 peaks the heat response where the score is 20% of the average.
-# - HEAT_WIDTH / COLD_WIDTH are the Lorentzian widths. COLD_WIDTH sets how
-#   far the forbidden-area repulsion reaches: 1 decays fast (tight halo),
-#   4 spreads buildings apart (the user's "everything is too close").
-MIN_HEAT = 0.2
-HEAT_WIDTH = 1.0
-COLD_WIDTH = 4.0
-
-# The roll (NO_AUTOPLACE v1.5): the weightmap, inverted upside down, is a
-# terrain — high weight is low ground. ROLL_BALLS balls drop on uniformly
-# random squares and roll downhill (greedy steepest ascent on weight, the
-# discrete gradient) until each rests in a local maximum; the pick is one
-# of the ROLL_K_BEST best resting spots. Forbidden tiles and already-
-# refused spots are craters the balls roll away from.
-ROLL_BALLS = 10
-ROLL_K_BEST = 3
-# The wilderness slope under the balls: -(distance to the nearest
-# drawable tile) plus this jitter (in [0, SLOPE_JITTER)). Legal weights
-# never dip below -1, so a slope at distance >= 1 always sits below every
-# drawable tile and balls roll into the legal region.
-_SLOPE_JITTER = 0.05
-
-# The roll's neighbour order (8-connected); ties keep the first best.
-_ROLL_NEIGHBOURS = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
+def square_outline_coords(r: int) -> list[tuple[int, int]]:
+    """Every offset (u, v) satisfying max(abs(u), abs(v)) == r — the
+    perimeter of the square of radius r."""
+    return [
+        (du, dv)
+        for du in range(-r, r + 1)
+        for dv in range(-r, r + 1)
+        if max(abs(du), abs(dv)) == r
+    ]
 
 
-def heat_response(h: float) -> float:
-    """Step 5: invert the normalised heat map —
-    HEAT_WIDTH / ((h - MIN_HEAT)² + HEAT_WIDTH)."""
-    return HEAT_WIDTH / ((h - MIN_HEAT) ** 2 + HEAT_WIDTH)
+def scan_nearest(i: int, j: int, map_values: list, predicate) -> int:
+    """Nearest-feature search: square perimeters in increasing radius,
+    1 through MAX_RADIUS; coordinates outside the map are ignored; return
+    the first matching radius; NO_FEATURE_DISTANCE when nothing is found.
+    No distances are accumulated."""
+    for r in range(1, MAX_RADIUS + 1):
+        for du, dv in square_outline_coords(r):
+            u, v = i + du, j + dv
+            if 0 <= u < MAP_SIZE and 0 <= v < MAP_SIZE:
+                if predicate(map_values[v * MAP_SIZE + u]):
+                    return r
+    return NO_FEATURE_DISTANCE
 
 
-def cold_response(c: float) -> float:
-    """Step 6: invert the normalised cold map —
-    COLD_WIDTH / (c² + COLD_WIDTH); the penalty peaks ON the forbidden
-    tiles (c = 0) and decays outward."""
-    return COLD_WIDTH / (c * c + COLD_WIDTH)
+def building_predicate(value) -> bool:
+    """The building occupancy predicate over the building map — the
+    server's `bids` array (indexmap: 0 = empty, 1+ = building id):
+    `value > 0` finds every building, including building id 1."""
+    return value > 0
 
 
-def mean_normalise(raw: list[float]) -> tuple[list[float], float]:
-    """Divide a field by its mean (total / SIZE²); zeros when empty."""
-    total = sum(raw)
-    mean = total / (SIZE * SIZE)
-    if mean <= 0:
-        return [0.0] * len(raw), 0.0
-    return [h / mean for h in raw], mean
+def invalid_predicate(value) -> bool:
+    """The binary invalid-map predicate (value == 1)."""
+    return value == 1
 
 
-def normalise_heat(raw: list[float]) -> tuple[list[float], float]:
-    """Step 3 for the heat field (kept as the tested public name)."""
-    return mean_normalise(raw)
+def lognormal_heat(d: float) -> float:
+    """The heat influence over the raw distance to the nearest building:
+    a lognormal peak at K = 8 with maximum 1, decaying on either side.
+    d <= 0 and the no-feature sentinel (49) carry zero influence."""
+    if d <= 0 or d == NO_FEATURE_DISTANCE:
+        return 0.0
+    return math.exp(
+        -(math.log(d / HEAT_K) ** 2) /
+        (2.0 * HEAT_LOG_SIGMA ** 2)
+    )
 
 
-def cold_field(forbidden: set[tuple[int, int]]) -> tuple[list[float], float]:
-    """Step 2: the cold map — accumulated distance (factor 1) from every
-    forbidden tile, with the field's total tracked for normalisation."""
-    col = [0.0] * SIZE
-    row = [0.0] * SIZE
-    for i, j in forbidden:
-        for x in range(SIZE):
-            col[x] += abs(x - i)
-            row[x] += abs(x - j)
-    field = [col[k % SIZE] + row[k // SIZE] for k in range(SIZE * SIZE)]
-    return field, sum(field)
+def gaussian_cold(d: float) -> float:
+    """The cold influence over the raw distance to the nearest invalid
+    location: a Gaussian decaying with the distance. d <= 0 and the
+    no-feature sentinel (49) carry zero influence; invalid cells are
+    explicitly set to coldmap = 1.0 by the caller."""
+    if d <= 0 or d == NO_FEATURE_DISTANCE:
+        return 0.0
+    return math.exp(
+        -(d ** 2) /
+        (2.0 * COLD_GAUSSIAN_SIGMA ** 2)
+    )
+
+
+def generate_maps(
+    invalidmap: list[int],
+    buildings_map: list,
+) -> tuple[list[float], list[float], list[float]]:
+    """Steps 4-7: the raw maps, the distributions and the sigmoid merge.
+
+    For every cell:
+        if invalidmap[i, j] == 0:
+            heatmap[i, j] = scan_nearest(i, j, buildings_map, building_predicate)
+            coldmap[i, j] = scan_nearest(i, j, invalidmap, invalid_predicate)
+        else:
+            heatmap[i, j] = 0
+            coldmap[i, j] = 1
+    then heatmap = lognormal_heat(raw), coldmap = gaussian_cold(raw),
+    weightmap = 1 / (1 + exp(-MERGE_SENSITIVITY * (heat - cold)))."""
+    heatmap = [0.0] * (MAP_SIZE * MAP_SIZE)
+    coldmap = [0.0] * (MAP_SIZE * MAP_SIZE)
+    for i in range(MAP_SIZE):
+        for j in range(MAP_SIZE):
+            idx = j * MAP_SIZE + i
+            if invalidmap[idx] == 0:
+                heatmap[idx] = scan_nearest(i, j, buildings_map, building_predicate)
+                coldmap[idx] = scan_nearest(i, j, invalidmap, invalid_predicate)
+            else:
+                heatmap[idx] = 0
+                coldmap[idx] = 1
+    heat_influence = [
+        0.0 if invalidmap[idx] == 1 else lognormal_heat(raw)
+        for idx, raw in enumerate(heatmap)
+    ]
+    cold_influence = [
+        1.0 if invalidmap[idx] == 1 else gaussian_cold(raw)
+        for idx, raw in enumerate(coldmap)
+    ]
+    weightmap = [
+        1.0 / (1.0 + math.exp(-MERGE_SENSITIVITY * (heat - cold)))
+        for heat, cold in zip(heat_influence, cold_influence)
+    ]
+    return heat_influence, cold_influence, weightmap
+
+
+def export_uint8(map_data: list[float]) -> bytes:
+    """The specified export: clip to [0, 1], scale by 255, rint, clamp,
+    uint8 (numpy-free equivalent of the given np.clip/np.rint chain)."""
+    return bytes(
+        min(255, max(0, round(min(max(value, 0.0), 1.0) * 255.0)))
+        for value in map_data
+    )
+
+
+def normalise_minmax(height_values: list[float]) -> list[float]:
+    """The terrain heightmap's min-max normalisation to [0, 1] (unchanged
+    by the heat/cold spec: the heightmap generation stays as it is)."""
+    if not height_values:
+        return []
+    lo, hi = min(height_values), max(height_values)
+    if hi <= lo:
+        return [0.0] * len(height_values)
+    span = hi - lo
+    return [(value - lo) / span for value in height_values]
+
+
+def maps_hex(picker: "HeatPicker") -> str:
+    """The picker's maps as `name=0x…` uint8 hex tokens, for visual
+    debugging (see tools/maptopng.py): the heatmap, the coldmap, the
+    merged weightmap, the binary invalidmap (0/255) and the terrain
+    heightmap (min-max normalised to [0, 1]; bright = high)."""
+    parts = [
+        "heat=0x" + export_uint8(picker.heat).hex(),
+        "cold=0x" + export_uint8(picker.cold).hex(),
+        "weight=0x" + export_uint8(picker.weights).hex(),
+        "invalid=0x" + export_uint8(picker.invalidmap).hex(),
+    ]
+    if picker.height:
+        parts.append("height=0x" + export_uint8(picker.height).hex())
+    return " ".join(parts)
 
 
 def _jitter(i: int, j: int) -> float:
@@ -587,28 +610,7 @@ def _distance_to(sources: set[tuple[int, int]]) -> list[int]:
     return dist
 
 
-def quantise_to_uint8(values: list[float]) -> bytes:
-    """Min-max scale a float field into 0..255 bytes (for visual logs)."""
-    if not values:
-        return b""
-    lo, hi = min(values), max(values)
-    if hi <= lo:
-        return bytes(len(values))
-    span = hi - lo
-    return bytes(round(255 * (v - lo) / span) for v in values)
-
-
-def maps_hex(picker: "HeatPicker") -> str:
-    """The picker's three maps as `name=0x…` uint8 hex tokens, for visual
-    debugging (see tools/maptopng.py): the heat response, the cold
-    response and the combined weight map — each min-max scaled to 0..255
-    (bright = high)."""
-    parts = [
-        "heat=0x" + quantise_to_uint8(picker.heat).hex(),
-        "cold=0x" + quantise_to_uint8(picker.cold).hex(),
-        "weight=0x" + quantise_to_uint8(picker.weights).hex(),
-    ]
-    return " ".join(parts)
+_MAPS_SEQ = [1]
 
 
 def write_maps_file(directory: str, kind: str, picker: "HeatPicker") -> Path:
@@ -625,29 +627,44 @@ def write_maps_file(directory: str, kind: str, picker: "HeatPicker") -> Path:
     return path
 
 
-_MAPS_SEQ = [1]
+# The roll: the weightmap, inverted upside down, is a terrain — high
+# weight is low ground. ROLL_BALLS balls drop on uniformly random squares
+# and roll downhill (greedy steepest ascent on weight, the discrete
+# gradient) until each rests in a local maximum; the pick is one of the
+# ROLL_K_BEST best resting spots.
+ROLL_BALLS = 10
+ROLL_K_BEST = 3
+# The wilderness slope under the balls: -(distance to the nearest
+# drawable tile) plus this jitter (in [0, SLOPE_JITTER)).
+_SLOPE_JITTER = 0.05
+
+# The roll's neighbour order (8-connected); ties keep the first best.
+_ROLL_NEIGHBOURS = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
 
 
 class HeatPicker:
     """Spot picker over the God-mirrored validity rules.
 
-    The placement pipeline (NO_AUTOPLACE v1.5):
-      1. accumulate each feature's distance × factor into the heat map
-         (house 1, town hall 2, market 1.5, roads 0.5, others 0.5); an
-         empty plot fills with the distance from the plot's centre;
-      2. accumulate the cold map: distance (factor 1) from every FORBIDDEN
-         tile (a tile no facing of this kind may occupy);
-      3. normalise the heat map by the plot's mean heat (total/2304);
-      4. normalise the cold map by its own mean;
-      5. invert the heat map: HEAT_WIDTH / ((h - MIN_HEAT)² + HEAT_WIDTH);
-      6. invert the cold map: COLD_WIDTH / (c² + COLD_WIDTH);
-      7. weightmap = heat - cold, clamped at 0, forbidden tiles zeroed;
-      8. THE 50-50 MIX (v1.6): even attempts roll the terrain (v1.5),
-         odd attempts draw one square from the weightmap as a weighted
-         distribution (v1.4); whichever comes up empty, the other covers.
-         Excluded spots are filtered/cratered in both. Randomness is
-         seeded from observable state (town seed, day, kind, attempt) —
-         random-feeling but reproducible.
+    The spatial maps follow the specified pipeline exactly:
+      1. constants: MAP_SIZE 48, MAX_RADIUS 8, NO_FEATURE_DISTANCE 49,
+         HEAT_K 8.0, HEAT_LOG_SIGMA 0.5, COLD_GAUSSIAN_SIGMA 8.0,
+         MERGE_SENSITIVITY 8.0;
+      2. invalidmap[i, j] = 0 if valid(i, j) else 1 (uint8 file: 0/255);
+      3. scan_nearest searches square perimeters (max(|du|, |dv|) == r)
+         from radius 1 through MAX_RADIUS and returns the first matching
+         radius — NO_FEATURE_DISTANCE (49) when nothing matches;
+      4. valid cells scan for the nearest building (the building map,
+         predicate value > 1) and the nearest invalid cell; invalid cells
+         get heat = 0 and cold = 1;
+      5. heatmap = lognormal_heat(raw) — a lognormal peak at K = 8;
+      6. coldmap = gaussian_cold(raw) — a Gaussian decaying with the
+         distance from invalid terrain;
+      7. weightmap = 1 / (1 + exp(-MERGE_SENSITIVITY * (heat - cold))) —
+         heat-dominated → 1, cold-dominated → 0, equal → 0.5;
+      then the picker draws on the weightmap: even attempts roll the
+      terrain (balls seeking local maxima), odd attempts draw from the
+      weightmap as a weighted distribution; whichever comes up empty, the
+      other covers.
 
     Randomness is seeded from observable state (town seed, day, kind,
     attempt), so the same input always yields the same pick, while the
@@ -660,27 +677,20 @@ class HeatPicker:
         self.state = state
         self.fit = scan_tiles(kind, maps, state)
         self.forbidden = frozenset(t for t, rots in self.fit.items() if not rots)
-        # steps 1 + 3: accumulated heat, mean-normalised
-        self.raw = heat_field(maps, state)
-        normalised, self.mean_heat = mean_normalise(self.raw)
-        # steps 2 + 4: the cold field, mean-normalised (none when the plot
-        # has no forbidden tiles at all)
-        cold_raw, self.total_cold = cold_field(self.forbidden)
-        if self.total_cold > 0:
-            cold_norm, _mean_cold = mean_normalise(cold_raw)
-        else:
-            cold_norm = [0.0] * (SIZE * SIZE)
-        # steps 5 + 6: the response curves
-        self.heat = [heat_response(h) for h in normalised]
-        self.cold = [cold_response(c) for c in cold_norm] if self.total_cold > 0 \
-            else [0.0] * (SIZE * SIZE)
-        # step 7: weightmap = heat - cold (the terrain; may dip below zero —
-        # the roll treats those as slopes, not flats). Forbidden tiles are
-        # zeroed in the observable map and become craters in the roll.
-        self.weights = [self.heat[k] - self.cold[k] for k in range(SIZE * SIZE)]
-        for i, j in self.forbidden:
-            self.weights[j * SIZE + i] = 0.0
-        # step 8's roll domain: every tile with a valid facing
+        # §2: the invalid map — binary, per this kind's validity
+        self.invalidmap = [1 if (i, j) in self.forbidden else 0
+                           for j in range(SIZE) for i in range(SIZE)]
+        # §4-§7: the specified spatial maps — the raw nearest-feature
+        # scans over the building map (the server's indexmap: building id
+        # per tile) and the invalid map, then the lognormal heat, the
+        # Gaussian cold and the sigmoid merge
+        self.heat, self.cold, self.weights = generate_maps(
+            self.invalidmap, _values(maps.get("indexmap")))
+        # the terrain heightmap (the server's 49×49 per-vertex map),
+        # normalised to [0, 1] for the visual bundle (unchanged)
+        height_values = [float(v) for v in _values(maps.get("serverheightmap"))]
+        self.height = normalise_minmax(height_values)
+        # the picker's drawable domain: every tile with a valid facing
         self.by_tile: dict[tuple[int, int], tuple[int, ...]] = {
             tile: rots for tile, rots in self.fit.items() if rots
         }

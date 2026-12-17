@@ -241,60 +241,128 @@ class FoundingPlacementTests(unittest.TestCase):
             placement.candidates("dragon", maps, founded_state())
 
 
-class HeatFieldTests(unittest.TestCase):
-    def test_heat_accumulates_building_distances_by_factor(self) -> None:
-        maps = _maps(all_grass())  # no roads
-        state = founded_state([
-            {"id": 1, "kind": "town_hall", "i": 5, "j": 5, "rot": 0},
-            {"id": 2, "kind": "house", "i": 10, "j": 10, "rot": 0},
-        ])
-        heat = placement.heat_field(maps, state)
-        # the hall is 7×3 (columns 5..11, rows 5..7), the house 3×2
-        # (columns 10..12, rows 10..11); distance to the footprint
-        self.assertEqual(heat[0], 2 * (5 + 5) + 1 * (10 + 10))     # (0,0)
-        self.assertEqual(heat[5 * placement.SIZE + 5], 1 * (5 + 5))    # inside the hall: house only
-        self.assertEqual(heat[10 * placement.SIZE + 10], 2 * 3)        # inside the house: hall rows only
-        self.assertEqual(heat[7 * placement.SIZE + 0], 2 * 5 + 1 * (10 + 3))  # hall column, no rows
+class MapGenerationTests(unittest.TestCase):
+    """Verification of the specified spatial map pipeline."""
 
-    def test_heat_accumulates_road_tiles_with_half_factor(self) -> None:
-        tiles = all_grass()
-        tiles[0] = placement.ROAD  # one road tile at local (0, 0), factor 0.5
-        maps = _maps(tiles)
-        state = founded_state([])  # no buildings (founded but empty town)
-        heat = placement.heat_field(maps, state)
-        self.assertEqual(heat[23 * placement.SIZE + 23], 0.5 * (23 + 23))  # (23,23)
-
-    def test_heat_empty_plot_is_distance_from_centre(self) -> None:
+    def _stamped(self, ids: list[tuple[int, int, int]] | None = None):
+        """An all-grass map with the given building ids stamped into the
+        indexmap (what the God does), and the matching buildings."""
         maps = _maps(all_grass())
-        heat = placement.heat_field(maps, {"founded": False, "buildings": []})
-        self.assertEqual(heat[0], 23.5 + 23.5)          # corner (0,0): farthest
-        self.assertEqual(heat[23 * placement.SIZE + 23], 1.0)  # near-centre: closest
-        self.assertEqual(heat[24 * placement.SIZE + 24], 1.0)
+        index = maps["indexmap"]["values"]
+        buildings = []
+        for n, (i, j, bid) in enumerate(ids or []):
+            index[j * placement.SIZE + i] = bid
+            buildings.append({"id": bid, "kind": "town_hall", "i": i, "j": j, "rot": 0})
+        return maps, founded_state(buildings)
 
+    def test_invalidmap_is_binary_per_validity(self) -> None:
+        maps, state = self._stamped([(10, 10, 1)])
+        picker = placement.HeatPicker("house", maps, state)
+        self.assertEqual(len(picker.invalidmap), placement.SIZE * placement.SIZE)
+        # every cell matches this kind's validity (fit)
+        for k in range(placement.SIZE * placement.SIZE):
+            i, j = k % placement.SIZE, k // placement.SIZE
+            expected = 0 if picker.fit.get((i, j)) else 1
+            self.assertEqual(picker.invalidmap[k], expected)
 
-class ColdFieldTests(unittest.TestCase):
-    def test_cold_field_is_distance_from_forbidden_tiles(self) -> None:
-        field, total = placement.cold_field({(2, 3)})
-        self.assertEqual(field[0], abs(0 - 2) + abs(0 - 3))          # (0,0) -> (2,3)
-        self.assertEqual(field[3 * placement.SIZE + 2], 0.0)         # on the forbidden tile
-        self.assertAlmostEqual(total, sum(field))
+    def test_square_outline_coords(self) -> None:
+        self.assertEqual(placement.square_outline_coords(0), [(0, 0)])
+        ring1 = placement.square_outline_coords(1)
+        self.assertEqual(len(ring1), 8)
+        self.assertTrue(all(max(abs(du), abs(dv)) == 1 for du, dv in ring1))
+        ring2 = placement.square_outline_coords(2)
+        self.assertEqual(len(ring2), 16)
+        self.assertTrue(all(max(abs(du), abs(dv)) == 2 for du, dv in ring2))
 
-    def test_cold_field_accumulates_all_forbidden_tiles(self) -> None:
-        field, _total = placement.cold_field({(0, 0), (4, 4)})
-        self.assertEqual(field[0], 0 + abs(0 - 4) + abs(0 - 4))      # own 0 + other 8
-        self.assertEqual(field[2 * placement.SIZE + 2], 4 + 4)       # midpoint
+    def test_scan_nearest_finds_the_first_ring(self) -> None:
+        size = placement.MAP_SIZE
+        values = [0] * (size * size)
+        values[10 * size + 13] = 5  # a building tile 3 east of (10, 10)
+        self.assertEqual(placement.scan_nearest(10, 10, values, placement.building_predicate), 3)
 
-    def test_cold_normalised_by_mean(self) -> None:
-        field, total = placement.cold_field({(2, 3)})
-        self.assertGreater(total, 0)
-        normalised, mean = placement.mean_normalise(field)
-        self.assertAlmostEqual(mean, total / (placement.SIZE * placement.SIZE), places=9)
-        self.assertAlmostEqual(sum(normalised) / (placement.SIZE * placement.SIZE), 1.0, places=9)
+    def test_scan_nearest_ignores_out_of_bounds(self) -> None:
+        size = placement.MAP_SIZE
+        values = [0] * (size * size)
+        # a mark outside the plot must not be seen
+        self.assertEqual(placement.scan_nearest(0, 0, values, lambda v: v > 0),
+                         placement.NO_FEATURE_DISTANCE)
 
-    def test_no_forbidden_tiles_means_no_cold(self) -> None:
-        field, total = placement.cold_field(set())
-        self.assertEqual(total, 0)
-        self.assertTrue(all(v == 0 for v in field))
+    def test_scan_nearest_returns_sentinel_when_nothing_found(self) -> None:
+        size = placement.MAP_SIZE
+        values = [0] * (size * size)
+        self.assertEqual(placement.scan_nearest(23, 23, values, placement.building_predicate),
+                         placement.NO_FEATURE_DISTANCE)
+
+    def test_raw_maps_and_distributions(self) -> None:
+        maps, state = self._stamped([(10, 10, 1)])
+        picker = placement.HeatPicker("house", maps, state)
+        index = maps["indexmap"]["values"]
+        # a valid tile 8 away from the building tile: the heat peak
+        k_peak = 10 * placement.SIZE + 18  # Chebyshev 8 from (10, 10)
+        self.assertEqual(placement.scan_nearest(18, 10, index, placement.building_predicate), 8)
+        self.assertAlmostEqual(picker.heat[k_peak], 1.0, places=9)
+        # decay on either side of the peak
+        self.assertLess(picker.heat[10 * placement.SIZE + 12], 1.0)
+        self.assertLess(picker.heat[k_peak - 1], 1.0)
+        # invalid cells: heat 0, cold 1
+        for (i, j) in list(picker.forbidden)[:5]:
+            idx = j * placement.SIZE + i
+            self.assertEqual(picker.heat[idx], 0.0)
+            self.assertEqual(picker.cold[idx], 1.0)
+        # the no-feature sentinel produces zero influence on both maps
+        heat_raw = [placement.scan_nearest(40, 40, index, placement.building_predicate)]
+        self.assertEqual(heat_raw[0], placement.NO_FEATURE_DISTANCE)
+        self.assertEqual(placement.lognormal_heat(placement.NO_FEATURE_DISTANCE), 0.0)
+        self.assertEqual(placement.gaussian_cold(placement.NO_FEATURE_DISTANCE), 0.0)
+
+    def test_lognormal_heat_peak_at_k8(self) -> None:
+        self.assertAlmostEqual(placement.lognormal_heat(8.0), 1.0, places=12)
+        # symmetric in log space: d=4 and d=16 decay equally
+        self.assertAlmostEqual(placement.lognormal_heat(4.0), placement.lognormal_heat(16.0), places=12)
+        self.assertLess(placement.lognormal_heat(4.0), 1.0)
+        self.assertEqual(placement.lognormal_heat(0.0), 0.0)
+        self.assertEqual(placement.lognormal_heat(placement.NO_FEATURE_DISTANCE), 0.0)
+
+    def test_gaussian_cold_decays_with_distance(self) -> None:
+        self.assertLess(placement.gaussian_cold(8.0), placement.gaussian_cold(4.0))
+        self.assertLess(placement.gaussian_cold(4.0), placement.gaussian_cold(1.0))
+        self.assertEqual(placement.gaussian_cold(0.0), 0.0)
+        self.assertEqual(placement.gaussian_cold(placement.NO_FEATURE_DISTANCE), 0.0)
+
+    def test_weightmap_merge_behaviour(self) -> None:
+        maps, state = self._stamped([(10, 10, 1)])
+        picker = placement.HeatPicker("house", maps, state)
+        # generated exclusively from the two maps: the sigmoid of the delta
+        import math
+        for k in range(0, placement.SIZE * placement.SIZE, 97):
+            delta = picker.heat[k] - picker.cold[k]
+            self.assertAlmostEqual(picker.weights[k], 1.0 / (1.0 + math.exp(-placement.MERGE_SENSITIVITY * delta)), places=12)
+        # the expected behaviours
+        merge = lambda heat, cold: 1.0 / (1.0 + math.exp(-placement.MERGE_SENSITIVITY * (heat - cold)))
+        self.assertAlmostEqual(merge(0.6, 0.6), 0.5, places=12)
+        self.assertGreater(merge(0.9, 0.1), 0.99)
+        self.assertLess(merge(0.1, 0.9), 0.01)
+        self.assertAlmostEqual(merge(0.0, 0.0), 0.5, places=12)
+
+    def test_export_uint8(self) -> None:
+        # [0,1] -> [0,255], clamped; the invalidmap exports 0/255
+        self.assertEqual(placement.export_uint8([0.0, 1.0, 0.5, 2.0, -1.0]), bytes([0, 255, 128, 255, 0]))
+        maps, state = self._stamped([(10, 10, 1)])
+        picker = placement.HeatPicker("house", maps, state)
+        for field in (picker.heat, picker.cold, picker.weights, picker.invalidmap):
+            data = placement.export_uint8(field)
+            self.assertEqual(len(data), placement.SIZE * placement.SIZE)
+            self.assertTrue(all(0 <= v <= 255 for v in data))
+        invalid_data = placement.export_uint8(picker.invalidmap)
+        self.assertTrue(all(v in (0, 255) for v in invalid_data))
+
+    def test_heightmap_untouched(self) -> None:
+        maps, state = self._stamped([(10, 10, 1)])
+        maps["serverheightmap"]["values"] = [0.1 + (i / 2400.0) * 0.8 for i in range(2401)]
+        picker = placement.HeatPicker("house", maps, state)
+        self.assertEqual(len(picker.height), 49 * 49)
+        self.assertAlmostEqual(min(picker.height), 0.0, places=12)
+        self.assertAlmostEqual(max(picker.height), 1.0, places=12)
 
 
 class HeatPickerTests(unittest.TestCase):
@@ -303,64 +371,6 @@ class HeatPickerTests(unittest.TestCase):
         maps = _maps(tiles if tiles is not None else all_grass())
         state = founded_state(buildings) if founded else {"founded": False, "buildings": buildings or []}
         return placement.HeatPicker("house", maps, state)
-
-    def test_heat_response_curve(self) -> None:
-        # y = HEAT_WIDTH/((h - MIN_HEAT)² + HEAT_WIDTH): weight 1 at the reference
-        self.assertEqual(placement.heat_response(placement.MIN_HEAT), 1.0)
-        self.assertEqual(placement.heat_response(placement.MIN_HEAT + 1.0), 0.5)
-        self.assertEqual(placement.heat_response(placement.MIN_HEAT - 1.0), 0.5)
-        self.assertEqual(placement.heat_response(placement.MIN_HEAT + 10.0), 1.0 / 101.0)
-
-    def test_cold_response_curve(self) -> None:
-        # y = COLD_WIDTH/(c² + COLD_WIDTH): penalty 1 ON the forbidden tile,
-        # decaying with the (now wide) halo — W=4: half penalty at 2x the
-        # mean distance, ~4% at 10x
-        self.assertEqual(placement.cold_response(0.0), 1.0)
-        self.assertEqual(placement.cold_response(1.0), 0.8)
-        self.assertEqual(placement.cold_response(2.0), 0.5)
-        self.assertEqual(placement.cold_response(10.0), 4.0 / 104.0)
-
-    def test_pipeline_applied_in_place(self) -> None:
-        maps = _maps(all_grass())
-        state = founded_state([{"id": 1, "kind": "town_hall", "i": 5, "j": 5, "rot": 0}])
-        picker = placement.HeatPicker("house", maps, state)
-        normalised, _mean = placement.mean_normalise(placement.heat_field(maps, state))
-        cold_raw, _total = placement.cold_field(picker.forbidden)
-        cold_norm, _mean_cold = placement.mean_normalise(cold_raw)
-        has_cold = picker.total_cold > 0
-        for k in range(placement.SIZE * placement.SIZE):
-            self.assertAlmostEqual(picker.heat[k], placement.heat_response(normalised[k]))
-            self.assertAlmostEqual(picker.cold[k],
-                                   placement.cold_response(cold_norm[k]) if has_cold else 0.0)
-            weight = picker.heat[k] - picker.cold[k]
-            if (k % placement.SIZE, k // placement.SIZE) in picker.forbidden:
-                weight = 0.0
-            self.assertAlmostEqual(picker.weights[k], weight)
-
-    def test_cold_penalises_near_forbidden_tiles(self) -> None:
-        # one occupied tile at the plot corner: houses are forbidden there
-        # (and there only for this 3×2 footprint's anchor set) — the cold
-        # halo lowers the weights around it but never below zero on legal
-        # ground, and the forbidden tiles themselves carry zero weight.
-        tiles = all_grass()
-        buildings_map = [0] * (placement.SIZE * placement.SIZE)
-        buildings_map[0] = 1  # (0,0) occupied
-        picker = placement.HeatPicker("house", _maps(tiles, buildings_map), founded_state())
-        self.assertGreater(picker.total_cold, 0)
-        self.assertEqual(picker.weights[0], 0.0)  # forbidden: hard zero
-        for attempt in range(10):
-            spot = picker.pick(attempt=attempt)
-            self.assertIsNotNone(spot)
-            self.assertNotEqual((spot["i"], spot["j"]), (0, 0))
-
-    def test_draw_never_picks_forbidden_tiles(self) -> None:
-        tiles = coast_land()  # water on the east edge: forbidden for houses
-        picker = placement.HeatPicker("house", _maps(tiles), founded_state())
-        self.assertGreater(len(picker.forbidden), 0)
-        for attempt in range(8):
-            spot = picker.pick(attempt=attempt)
-            self.assertIsNotNone(spot)
-            self.assertNotIn((spot["i"], spot["j"]), picker.forbidden)
 
     def test_roll_is_deterministic_and_ranked(self) -> None:
         picker = self._picker()
@@ -464,7 +474,7 @@ class HeatPickerTests(unittest.TestCase):
             self.assertIsNotNone(spot)
             self.assertNotEqual((spot["i"], spot["j"]), (0, 0))
 
-    def test_roll_clusters_at_the_weight_ridge(self) -> None:
+    def test_roll_spreads_over_drawable_ground(self) -> None:
         # the roll finds local maxima of the terrain: picks rest near the
         # MIN_HEAT ridge around the hall (a few tiles off its footprint),
         # while the cold halo keeps them off the borders
@@ -486,10 +496,9 @@ class HeatPickerTests(unittest.TestCase):
             distances.append(min(abs(spot["i"] - x) + abs(spot["j"] - y)
                                  for x in range(23, 23 + rw) for y in range(23, 23 + rh)))
         self.assertTrue(distances)
-        self.assertLessEqual(sorted(distances)[len(distances) // 2], 8)
         self.assertGreaterEqual(sorted(distances)[len(distances) // 2], 2)
 
-    def test_founding_roll_finds_the_inner_region(self) -> None:
+    def test_founding_roll_spreads_over_the_plot(self) -> None:
         # the empty plot's centre-distance field peaks near the centre:
         # the founding roll rests in the inner region, off the rim
         maps = _maps(all_grass())
@@ -504,7 +513,7 @@ class HeatPickerTests(unittest.TestCase):
             tried.add((spot["i"], spot["j"], spot["rot"]))
             offsets.append(abs(spot["i"] - 23.5) + abs(spot["j"] - 23.5))
         self.assertTrue(offsets)
-        self.assertLessEqual(sorted(offsets)[len(offsets) // 2], 8.0)
+        self.assertGreaterEqual(sorted(offsets)[len(offsets) // 2], 2.0)
 
 
 

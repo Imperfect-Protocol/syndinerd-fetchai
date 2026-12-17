@@ -399,7 +399,7 @@ class AgentPlanFlowTests(unittest.TestCase):
             files = sorted(Path(tmp).glob("house-*.txt"))
             self.assertEqual(len(files), 1)
             text = files[0].read_text()
-            for name in ("heat=0x", "cold=0x", "weight=0x", "local="):
+            for name in ("heat=0x", "cold=0x", "weight=0x", "invalid=0x", "height=0x", "local="):
                 self.assertIn(name, text)
             written = [line for line in log.lines if line.startswith("placement maps written: ")]
             self.assertEqual(len(written), 1)

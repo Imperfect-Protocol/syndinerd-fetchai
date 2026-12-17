@@ -372,3 +372,58 @@ the port is still busy, and only then starts. Verified: clean boot
 (Almanac registered, manifest published, mailbox client up), double-run
 works; the "Event loop is closed" lines seen earlier were shutdown noise
 from the kill, not the crash.
+
+Follow-up (2026-12-17, same chapter, user-directed): steps 4/5 switched to
+min/max normalisation — find each map's min and max and scale every value
+(min → 0, max → 1; a constant map stays zeroed). Both fields now land in
+[0, 1]: the sigmoid carries a real gradient (low near buildings, high far
+from them) and the uint8 images show the gradient instead of saturating.
+The weightmap is dark near buildings and bright far from them, so
+placement spreads buildings apart.
+
+Follow-up (2026-12-17, same chapter, user-directed): the bundle carries the
+terrain heightmap too — the server's 49×49 per-vertex `serverheightmap`
+min-max normalised to [0, 1] and written as `height=0x…` (a constant
+heightmap renders zeroed; the tool renders any square size). collect_cold
+accepts plain sets (frozenset key for the cache).
+
+Follow-up (2026-12-17, same chapter, user-directed, executed verbatim):
+the map generation was REWRITTEN to the given specification — wholesale.
+collect_heat: every VALID destination accumulates factor(building) ×
+distance² per building (buildings only, roads removed; location = the
+stored anchor; squared Euclidean); collect_cold: every square
+accumulates distance² to every INVALID location (the quadruple loop
+factored algebraically — per-column/per-row counts — identical result,
+verified against a naive reference on sampled tiles); normalise each by
+its mean CONTRIBUTION (total/heat_count, total/cold_count); merge with
+the logistic sigmoid `1/(1+exp(-8×(heat-cold)))` (sensitivity 8.0) in the
+numerically stable form (the naive exp overflows — the normalised fields
+span far beyond [0,1] because the cold map sums ~96 contributions per
+square versus one per building); files map [0,1]→[0,255] uint8 (clamped
+— the normalised values saturate, the images are white where values
+exceed 1). Verification per the spec's list: independence, buildings-
+only heat, invalid-only cold, sigmoid-only merge, expected behaviour
+(equal→0.5, cold→0, heat→1), 48×48, uint8 range. The weightmap is
+near-uniform under this pipeline (the sigmoid saturates), so placement
+picks spread across the drawable ground; the roll/draw/mix plumbing is
+unchanged. 34 placement tests; all suites green; dist rebuilt.
+
+Follow-up (2026-12-17, same chapter, user-directed, ChatGPT-reviewed spec):
+the spatial maps were REWRITTEN wholesale to the specified pipeline —
+square-outline nearest-feature search (perimeters r=1..8, Chebyshev,
+first match, 49 when nothing), the raw scans over the building map (bids,
+predicate value > 0 per GPT's correction — the naive value > 1 missed
+building id 1) and the invalid map (== 1), lognormal heat (peak at K=8,
+maximum 1), Gaussian cold (decaying from invalid terrain), the sigmoid
+merge (sensitivity 8: heat→1, cold→0, equal→0.5, neither→0.5), invalid
+cells fixed at heat=0/cold=1 (the distributions apply to valid cells
+only — the Gaussian pass was smoothing the explicit 1.0 to 0.9922 until
+fixed), the uint8 export (clip [0,1] ×255 rint clamp; the invalidmap
+0/255). The bundle carries heat/cold/weight/invalid/height. The old
+factor-weighted accumulation, min-max/mean normalisations and Lorentzian
+curves are gone (no min-max, no distance accumulation — the search
+returns radii). 37 placement tests (outline coords, scan, distributions,
+merge, export, 49-sentinel), 20 town-loop tests; all suites green; dist
+rebuilt. Rendered check: the FakeGod fixture (unstamped indexmap) shows
+0.5 over open ground and 0 on the invalid borders; the live behaviour is
+driven by the real stamped bids.
