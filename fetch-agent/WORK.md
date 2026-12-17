@@ -49,9 +49,16 @@ Follow-up: wire `normalise_letter()` into `agent.py` plan_town flow (see `town-p
 
 - **Who:** (fetch-ai coding session)
 - **Started:** 2026-12-17
-- **Status:** Planned
+- **Status:** In Progress
 - **Details:** [docs/TOWN_PLANNER.md](docs/TOWN_PLANNER.md)
 
+2026-12-17 (ASI:One): implemented in two modules.
+
+- `simulator.py` — batch simulator, pure/no I/O: ASSETS mirror of `god.ts` (cost/buildDays/upkeep/requires/people), `Simulation` credit/day ledger (whole-town net income: fish revenue needs market+dock+yard, upkeep of all complete buildings), `PlanWalker` over the plan expression (`then` gates, `and` priority-ordered frontier, `or` resolved once by state-validity + sha256 coin), `make_plan(tree, state, code)` → full command list incl. `next day` (wishes count TOTALS, existing placed buildings subtract; ranges build MIN, extend toward MAX with leftover credits; unfounded towns get founding prepended; stall = day-horizon exceeded → `planning_stalled`).
+- `planner.py` — live-loop surface, resumable `Planner.next(state)` → `NextCommand{command, done, message, warnings}`: re-runs `make_plan` from the CURRENT state each call and returns its first command, so real credits/placements/day override estimates at every step; no planner-side memory between calls. The live loop uses ONLY this module.
+- `agent.py --plan-only "letter or (plan expr)"` prints the plan as readable text via `normalise.render_plan`: pure render of the expression, both or-branches shown as `{ ... } or { ... }`, counts as repeated lines, `build boat` label. Fully offline — no God calls, no town state, no `--code`/`--state-file` flags, no `SYNDINERD_CODE` fallback.
+- Tests: `test_simulator.py` (14) + `test_planner.py` (6, incl. a toy-God loop driving `next()` to `done`); full suite 58 OK.
+- Follow-ups: wire `Planner.next` into the `plan_town` message flow (see `town-planner-loop`); verify ASSETS mirror against `god.ts` when it changes. Wishes count TOTALS, so "another/one more house" phrasing needs a state-aware count bump in the agent loop (letter says "more", agent adds current count + 1).
 New pure `planner.py` in agent (no I/O, no LLM). Planner lives in agent, NOT in God/Convex. Graph data mirrors `god.ts` (single source in agent, verify against god.ts): hard prereqs (town_hall first; house/dock/yard/market/church/car_park require town_hall; fishboat requires dock and fishboats < 4*docks) + costs/buildDays. Soft gate (policy): defer market/yard/dock until house_count >= 3. Functions: `derive_state(state_json, identity_json)` (founded, credits, day, placed/complete counts, population total/employed), `remaining_wishlist(request, state)`, `valid_moves(state, remaining, graph)`, `pick_next(moves)` deterministic tie-break: dock, yard, fishboat, market, house, car_park, church, town_hall; then lower cost; then request order. No RNG.
 
 ## town-planner-loop

@@ -23,7 +23,7 @@ import time
 from collections import OrderedDict
 from dataclasses import replace
 from datetime import datetime, timezone
-from typing import Awaitable, Callable, Sequence
+from typing import Any, Awaitable, Callable, Sequence
 from uuid import uuid4
 
 try:
@@ -36,7 +36,7 @@ except ImportError:
 from fetch_users_ping import track_shipmas_user
 from god_client import GodClient
 from llm_client import complete_sync, resolve_llm_config
-from normalise import normalise_letter
+from normalise import normalise_letter, parse_plan_expression, render_plan
 from pairing import PAIRINGS, Binding
 
 logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(name)s: %(message)s")
@@ -643,6 +643,13 @@ def main() -> None:
         action="store_true",
         help="Enable debug logging (shows LLM normalisation prompt/output).",
     )
+    parser.add_argument(
+        "--plan-only",
+        type=str,
+        default=None,
+        help="Print the plan for a letter or a plan expression as readable text. "
+             "Pure simulation preview: no SyndiNERD app calls, no town state.",
+    )
     args = parser.parse_args()
 
     if args.debug:
@@ -653,6 +660,22 @@ def main() -> None:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return
 
+    if args.plan_only is not None:
+        raw = args.plan_only.strip()
+        try:
+            if raw.startswith("("):
+                tree = parse_plan_expression(raw)
+            else:
+                normalised = normalise_letter(raw)
+                if normalised.get("op") != "plan_town":
+                    print(json.dumps(normalised, ensure_ascii=False, indent=2))
+                    return
+                tree = normalised["tree"]
+            print(render_plan(tree))
+        except Exception as exc:
+            print(json.dumps({"op": "plan", "ok": False,
+                              "error": f"{type(exc).__name__}: {exc}"}, indent=2))
+        return
     if args.local_test is not None:
         output = asyncio.run(handle_user_query(args.local_test, track_usage=False))
         print(output)
@@ -671,6 +694,3 @@ agent = create_uagent()
 if __name__ == "__main__":
     main()
 
-
-if __name__ == "__main__":
-    main()

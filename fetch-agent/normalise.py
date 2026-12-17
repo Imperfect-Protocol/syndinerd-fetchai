@@ -24,6 +24,7 @@ import urllib.request
 from typing import Any
 
 from llm_client import _float_env, resolve_llm_config
+from simulator import COMMAND_LABELS
 
 LOGGER = logging.getLogger("shipmas.fetch_agent.normalise")
 
@@ -252,6 +253,61 @@ def expr_to_string(tree: dict[str, Any]) -> str:
         return f'(unknown "{tree["text"]}")'
     joiner = {"seq": " then ", "par": " and ", "alt": " or "}[kind]
     return "(" + joiner.join(expr_to_string(kid) for kid in tree["kids"]) + ")"
+
+
+def render_plan(node: dict[str, Any]) -> str:
+    """Human-readable plan: 'then'/'and' become lines in order, 'or' becomes
+    braced alternatives with EVERY option shown, counts become repeated lines.
+
+    Example: ((build_house then build_dock) and (build_market or (build_fishboat times 3)))
+      build house
+      build dock
+      {
+        build market
+      } or {
+        build boat
+        build boat
+        build boat
+      }
+    """
+    lines: list[str] = []
+    _render_node(node, lines)
+    return "\n".join(lines)
+
+
+def _render_node(node: dict[str, Any], lines: list[str]) -> None:
+    kind = node["t"]
+    if kind == "build":
+        label = COMMAND_LABELS.get(node["kind"], node["kind"])
+        if "max" in node:
+            for _ in range(max(1, int(node["min"]))):
+                lines.append(f"build {label}")
+            lines.append(f"# maybe up to {int(node['max'])}")
+            return
+        for _ in range(max(1, int(node.get("count", 1)))):
+            lines.append(f"build {label}")
+    elif kind == "next_day":
+        for _ in range(max(1, int(node.get("count", 1)))):
+            lines.append("next day")
+    elif kind == "unknown":
+        lines.append(f'# ignored: {node.get("text", "")}')
+    elif kind in ("seq", "par"):
+        for kid in node.get("kids", []):
+            _render_node(kid, lines)
+    elif kind == "alt":
+        options: list[list[str]] = []
+        for kid in node.get("kids", []):
+            option_lines: list[str] = []
+            _render_node(kid, option_lines)
+            options.append(option_lines)
+        lines.append("{")
+        for index, option in enumerate(options):
+            lines.extend("  " + line for line in option)
+            if index < len(options) - 1:
+                lines.append("} or {")
+        lines.append("}")
+    else:
+        raise ValueError(f"unknown plan node {kind!r}")
 
 
 def _has_actions(tree: dict[str, Any]) -> bool:

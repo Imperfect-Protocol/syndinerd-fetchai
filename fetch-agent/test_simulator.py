@@ -1,0 +1,161 @@
+"""Tests for the batch town simulator (pure simulation, no I/O)."""
+
+import unittest
+
+import simulator
+from simulator import make_plan
+
+
+def state(credits=10_000, day=0, founded=True, buildings=None):
+    if buildings is None:
+        # a founded town always has its town hall in the state
+        buildings = [{"kind": "town_hall", "complete": True}] if founded else []
+    return {
+        "day": day,
+        "credits": credits,
+        "founded": founded,
+        "buildings": buildings,
+    }
+
+
+def hall():
+    return {"kind": "town_hall", "complete": True}
+
+
+class SimulatorTests(unittest.TestCase):
+    def test_single_build_on_founded_town(self) -> None:
+        result = make_plan({"t": "build", "kind": "house", "count": 1}, state(), "0xtest")
+        self.assertTrue(result["ok"])
+        self.assertEqual([c["command"] for c in result["commands"]], ["build house"])
+        self.assertEqual(result["commands"][0]["cost"], 500)
+        self.assertEqual(result["estimated_spent"], 500)
+
+    def test_unfounded_town_gets_founding_prepended(self) -> None:
+        result = make_plan({"t": "build", "kind": "house", "count": 1},
+                           state(founded=False, buildings=[]), "0xtest")
+        commands = [c["command"] for c in result["commands"]]
+        self.assertEqual(commands[0], "build town hall")
+        self.assertIn("not founded", " ".join(result["warnings"]))
+
+    def test_prereq_blocks_until_complete_then_day_advances(self) -> None:
+        # fresh hall takes 7 days; dock waits for it -> next days in between
+        result = make_plan(
+            {"t": "seq", "kids": [
+                {"t": "build", "kind": "town_hall", "count": 1},
+                {"t": "build", "kind": "dock", "count": 1},
+            ]},
+            state(credits=10_000, founded=False, buildings=[]), "0xtest")
+        commands = [c["command"] for c in result["commands"]]
+        self.assertEqual(commands[0], "build town hall")
+        self.assertIn("next day", commands)
+        dock_index = commands.index("build dock")
+        # dock only after the hall completed (7 build days)
+        self.assertGreaterEqual(result["commands"][dock_index]["day"], result["commands"][0]["day"] + 7)
+
+    def test_and_uses_rules_priority_not_prompt_order(self) -> None:
+        # prompt order: market before dock — rules priority builds dock first
+        tree = {"t": "par", "kids": [
+            {"t": "build", "kind": "market", "count": 1},
+            {"t": "build", "kind": "dock", "count": 1},
+        ]}
+        result = make_plan(tree, state(), "0xtest")
+        commands = [c["command"] for c in result["commands"]]
+        self.assertLess(commands.index("build dock"), commands.index("build market"))
+
+    def test_market_waits_for_dock_and_yard_completion(self) -> None:
+        tree = {"t": "par", "kids": [
+            {"t": "build", "kind": "dock", "count": 1},
+            {"t": "build", "kind": "yard", "count": 1},
+            {"t": "build", "kind": "market", "count": 1},
+        ]}
+        result = make_plan(tree, state(), "0xtest")
+        commands = [c["command"] for c in result["commands"]]
+        self.assertLess(commands.index("build dock"), commands.index("build market"))
+        self.assertLess(commands.index("build yard"), commands.index("build market"))
+
+    def test_existing_buildings_subtracted(self) -> None:
+        result = make_plan(
+            {"t": "build", "kind": "house", "count": 10},
+            state(buildings=[hall()] + [{"kind": "house", "complete": True} for _ in range(13)]),
+            "0xtest")
+        self.assertEqual([c["command"] for c in result["commands"]], [])
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["done"])
+        self.assertTrue(any("already have 13" in w for w in result["warnings"]))
+
+    def test_next_day_leaf_emits_n_commands(self) -> None:
+        result = make_plan({"t": "next_day", "count": 10}, state(), "0xtest")
+        self.assertEqual([c["command"] for c in result["commands"]], ["next day"] * 10)
+        self.assertEqual(result["total_days"], 10)
+
+    def test_range_builds_min_in_main_pass(self) -> None:
+        result = make_plan(
+            {"t": "build", "kind": "fishboat", "min": 2, "max": 3},
+            state(credits=2_600, buildings=[hall(), {"kind": "dock", "complete": True}]), "0xtest")
+        boats = [c for c in result["commands"] if c["command"] == "build boat"]
+        self.assertEqual(len(boats), 2)
+
+    def test_range_extends_toward_max_with_leftover_credits(self) -> None:
+        result = make_plan(
+            {"t": "build", "kind": "fishboat", "min": 2, "max": 3},
+            state(credits=10_000, buildings=[hall(), {"kind": "dock", "complete": True}]), "0xtest")
+        boats = [c for c in result["commands"] if c["command"] == "build boat"]
+        self.assertEqual(len(boats), 3)
+
+    def test_alt_resolves_deterministically(self) -> None:
+        tree = {"t": "alt", "kids": [
+            {"t": "build", "kind": "market", "count": 1},
+            {"t": "build", "kind": "yard", "count": 1},
+        ]}
+        first = make_plan(tree, state(), "0xtest")
+        second = make_plan(tree, state(), "0xtest")
+        self.assertEqual([c["command"] for c in first["commands"]],
+                         [c["command"] for c in second["commands"]])
+        kinds = {c["command"] for c in first["commands"]}
+        self.assertTrue(kinds == {"build market"} or kinds == {"build yard"})
+        self.assertTrue(any("or-group resolved" in w for w in first["warnings"]))
+
+    def test_income_accrues_on_day_advance(self) -> None:
+        # a completed market with dock+yard earns; credits must grow on next day
+        buildings = [hall(), {"kind": "dock", "complete": True},
+                     {"kind": "yard", "complete": True}, {"kind": "market", "complete": True},
+                     {"kind": "fishboat", "complete": True}]
+        sim = simulator.Simulation(state(credits=100, buildings=buildings), "0xtest", [])
+        before = sim.credits
+        sim.advance_day()
+        # population 4+2+2+12+4=24; supply min(24, 44)=24 fish -> 96cr
+        # upkeep of all complete: hall 5 + dock 4 + yard 3 + market 5 + fishboat 5 = 22
+        self.assertGreater(sim.credits, before)
+        self.assertEqual(sim.credits - before, 96 - 22)
+
+    def test_market_earns_nothing_without_dock_and_yard(self) -> None:
+        buildings = [hall(), {"kind": "market", "complete": True}, {"kind": "fishboat", "complete": True}]
+        sim = simulator.Simulation(state(credits=100, buildings=buildings), "0xtest", [])
+        sim.advance_day()
+        # no dock/yard -> no sales; upkeep of hall 5 + market 5 + fishboat 5 = 15
+        self.assertEqual(sim.credits, 100 - 15)
+
+    def test_unknown_wish_ignored_with_warning(self) -> None:
+        tree = {"t": "par", "kids": [
+            {"t": "build", "kind": "house", "count": 1},
+            {"t": "unknown", "text": "a dragon"},
+        ]}
+        result = make_plan(tree, state(), "0xtest")
+        self.assertTrue(result["ok"])
+        self.assertTrue(any("dragon" in w for w in result["warnings"]))
+
+    def test_stall_reported_when_income_cannot_fund(self) -> None:
+        # church costs 1000, town has 0 credits, no income sources -> stall
+        result = make_plan(
+            {"t": "seq", "kids": [
+                {"t": "build", "kind": "town_hall", "count": 1},
+                {"t": "build", "kind": "church", "count": 1},
+            ]},
+            state(credits=0, founded=False, buildings=[]), "0xtest")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "planning_stalled")
+        self.assertTrue(result["commands"])  # partial plan still reported
+
+
+if __name__ == "__main__":
+    unittest.main()

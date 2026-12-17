@@ -89,6 +89,32 @@ class ExpressionParserTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             normalise.parse_plan_expression("(build_house) build_dock")
 
+    def test_render_plan_matches_spec(self) -> None:
+        """The --plan-only output the user specified, exactly."""
+        tree = normalise.parse_plan_expression(
+            "((build_house then build_dock) and (build_market or (build_fishboat times 3)))")
+        self.assertEqual(normalise.render_plan(tree), "\n".join([
+            "build house",
+            "build dock",
+            "{",
+            "  build market",
+            "} or {",
+            "  build boat",
+            "  build boat",
+            "  build boat",
+            "}",
+        ]))
+
+    def test_render_plan_range_and_unknown(self) -> None:
+        tree = normalise.parse_plan_expression(
+            '((build_fishboat times (2 to 4)) and (unknown "a dragon"))')
+        self.assertEqual(normalise.render_plan(tree), "\n".join([
+            "build boat",
+            "build boat",
+            "# maybe up to 4",
+            "# ignored: a dragon",
+        ]))
+
     def test_no_actions_means_chat(self) -> None:
         tree = normalise.parse_plan_expression('(unknown "happiness")')
         self.assertFalse(normalise._has_actions(tree))
