@@ -209,3 +209,47 @@ py_compile clean; `test_town_loop` 16 OK; all suites green
 (test_placement/test_planner/test_simulator/test_normalise/test_smoke —
 97 tests OK). Plan file `NO_AUTOPLACE_TASKS.md` updated to the new reply
 wording.
+
+## additive-wish-semantics
+
+- **Who:** Big Pickle (opencode)
+- **Started:** 2026-12-17
+- **Status:** Done
+- **Completed:** 2026-12-17
+
+User report: `build additional 3 houses` on a town that already had 3 houses
+replied "Your town already satisfies that wish - nothing to build." Wish
+counts were totals, so an already-met count looked satisfied. Per the user:
+build wishes are ACTIONS — if the town already has 3 houses, "build 3
+houses" means 3 MORE; "more/additional/another/extra" say it explicitly.
+
+Changed:
+- `normalise.py`: the plan-expression grammar gained an optional `add`
+  prefix (`expression := ["add"] conj`). The system prompt now tells the
+  LLM to prefix the expression for commands that EXTEND the town
+  (imperative "build …", "more/additional/another/extra") and to emit the
+  plain expression for town specs ("I would like my town to have 10
+  houses" -> totals). `normalise_letter` strips the prefix, sets
+  `meta.intent = "add"|"total"` (explicit markers in the player's words
+  force "add" even if the LLM forgot), and no-letter-marker defaults to
+  totals. New pure `shift_tree_for_additions(tree, placed)`: every build
+  leaf's count (and min/max range) grows by the town's current placed
+  count of that kind; unknown/next_day leaves untouched; the original
+  tree is not mutated.
+- `agent.py`: for `plan_town` wishes with intent "add", the handler reads
+  the town state once (before the loop), counts placed buildings per kind,
+  shifts the tree, regenerates the canonical plan string, and passes the
+  same snapshot into the loop. Totals wishes (and resumes) are unchanged;
+  the "already satisfies" reply now only fires for totals wishes — where
+  it is correct (a spec already met).
+- `town_loop.py`: `run_plan(..., state=None)` accepts a pre-fetched
+  snapshot so the loop starts from exactly the state the counts were
+  baked from (no double fetch; malformed snapshot falls back to a fresh
+  fetch).
+
+Verification: py_compile clean; test_normalise 27 OK (intent detection,
+prefix stripping, shift helper incl. ranges/nesting/unknown/next_day,
+immutability), test_town_loop 22 OK (additive wish builds 3 MORE and the
+town ends with 6 houses; totals wish still replies "already satisfies";
+run_plan state-param call-count assertions), smoke 16 OK, planner/
+simulator/placement OK. dist/ rebuilt.

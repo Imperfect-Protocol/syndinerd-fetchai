@@ -48,6 +48,7 @@ prose, no markdown fences, no thinking out loud.
 
 Grammar (precedence, loosest -> tightest: "and", then "or", then "then";
 parentheses group and override):
+  expression := ["add" | "total"] conj
   conj  := unit ("and" unit)*
   unit  := seq ("or" seq)*
   seq   := elem ("then" elem)*
@@ -75,6 +76,20 @@ Semantics of the connectives:
   times N = how many; times (MIN to MAX) = a range the planner may fill.
   next_day times N = explicitly wait N days at that point in the plan.
 
+ADDITIVE vs TOTALS (the "add"/"total" prefix):
+  - DEFAULT is ADDITIVE: the player is ordering construction, so the
+    counts mean HOW MANY MORE the God should raise. Prefix the expression
+    with "add":  add (((build_house times 3) then build_dock) and build_market)
+    This covers build commands ("build 3 houses"), extensions ("build
+    additional 3 houses", "3 more houses", "another dock", "2 extra
+    boats"), and "we also need …" wish lists.
+  - Use the "total" prefix ONLY when the message explicitly describes the
+    town's overall composition — "my town should have", "exactly", "at
+    least", "in total", "the town is to consist of". Prefix the
+    expression with "total":  total ((build_house times 10) and build_church)
+    The counts then mean TOTALS (the planner checks what already stands).
+  - A plain expression (no prefix) means ADDITIVE.
+
 Extraction rules:
 1. Scan the WHOLE message. Greetings ("Dear Artificial God"), sign-offs
    ("Cheers, Sonia"), feelings, weather and scenery are decoration: ignore
@@ -97,18 +112,22 @@ Extraction rules:
 Examples:
 
 "I would like 10 houses, 1 market place, 2 yards, 3 boats, and a church."
-((build_house times 10) and build_market and (build_yard times 2) and (build_boat times 3) and build_church)
+total (((build_house times 10) and build_market and (build_yard times 2) and (build_boat times 3) and build_church))
 
 "Please build me a town: first a dock, then 2 markets, then boats; and a church."
-(((build_dock) then (build_market times 2)) then (build_boat times 2) and build_church)
+add (((build_dock) then (build_market times 2)) then (build_boat times 2) and build_church)
 
 "3 houses, a market or a yard, whatever fits"
-((build_house times 3) and (build_market or (build_yard times 1)))
+add ((build_house times 3) and (build_market or (build_yard times 1)))
 """
 
 REPAIR_PROMPT = """Your previous output was not a valid plan expression.
 Error: {error}
 Return ONLY the corrected plan expression."""
+
+# Explicit additive markers in the player's own words: these force the
+# "add" intent even if the LLM emitted a plain expression.
+_ADD_MARK_RE = re.compile(r"\b(more|additional|another|extra)\b", re.IGNORECASE)
 
 _TOKEN_RE = re.compile(r'\(|\)|"[^"]*"|[A-Za-z_][A-Za-z0-9_]*|\d+')
 
@@ -316,6 +335,28 @@ def _has_actions(tree: dict[str, Any]) -> bool:
     return any(_has_actions(kid) for kid in tree["kids"])
 
 
+def shift_tree_for_additions(tree: dict[str, Any], placed: dict[str, int]) -> dict[str, Any]:
+    """Bake an ADDITIVE wish into TOTAL targets: every build leaf's count
+    (or min/max range) grows by what the town already has, so the
+    memoryless planner — which compares counts against placed buildings —
+    sees a plain totals wish. Returns a new tree; the original is kept
+    for the canonical plan string."""
+    kind = tree.get("t")
+    if kind == "build":
+        added = placed.get(tree.get("kind") or "", 0)
+        node = dict(tree)
+        if added:
+            if "max" in node:
+                node["min"] = node.get("min", 1) + added
+                node["max"] = node.get("max", 1) + added
+            else:
+                node["count"] = node.get("count", 1) + added
+        return node
+    if kind in ("seq", "par", "alt"):
+        return {**tree, "kids": [shift_tree_for_additions(kid, placed) for kid in tree.get("kids") or []]}
+    return dict(tree)  # next_day / unknown: unchanged
+
+
 def validate_plan_tree(tree: dict[str, Any]) -> dict[str, Any]:
     """Structural validation beyond the grammar: ranges sane, non-empty."""
     if tree["t"] in ("seq", "par", "alt") and not tree.get("kids"):
@@ -422,6 +463,16 @@ def normalise_letter(user_text: str, *, timeout_seconds: float | None = None,
             expression = _strip_fences(content)
             if expression.lower() == "nothing":
                 return {"op": "chat"}
+            # intent: the LLM prefixes with "add" (the default) or "total"
+            # for explicit town specs; additive markers in the player's
+            # words force "add" even if the LLM emitted a plain expression.
+            intent = "add"
+            prefix = re.match(r"\s*(add|total)\b", expression, re.IGNORECASE)
+            if prefix:
+                intent = prefix.group(1).lower()
+                expression = expression[prefix.end():].lstrip()
+            elif _ADD_MARK_RE.search(raw):
+                intent = "add"
             tree = validate_plan_tree(parse_plan_expression(expression))
             if not _has_actions(tree):
                 return {"op": "chat"}
@@ -429,7 +480,7 @@ def normalise_letter(user_text: str, *, timeout_seconds: float | None = None,
                 "op": "plan_town",
                 "plan": expr_to_string(tree),
                 "tree": tree,
-                "meta": {"raw_length": len(raw)},
+                "meta": {"raw_length": len(raw), "intent": intent},
             }
         except Exception as exc:
             last_error = f"{type(exc).__name__}: {exc}"

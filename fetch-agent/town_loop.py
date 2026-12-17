@@ -199,8 +199,14 @@ def run_plan(
     max_steps: int = 50,
     time_budget_seconds: float = 6.0,
     log: Any | None = None,
+    state: dict[str, Any] | None = None,
 ) -> LoopResult:
-    """Execute the wish tree against the live town, step by step."""
+    """Execute the wish tree against the live town, step by step.
+
+    `state` optionally provides a freshly read town snapshot (used when
+    the caller already fetched state to bake additive wishes into the
+    tree), so the loop starts from exactly that state instead of fetching
+    a second one."""
     # hosted ctx.logger has only single-string .info; local default is DEBUG
     emit = log.info if log is not None else (lambda message: LOGGER.debug(message))
     planner = Planner(tree, code)
@@ -221,7 +227,12 @@ def run_plan(
             int(state["credits"]) if state.get("credits") is not None else None,
         )
 
-    state = _town_state(god.state(code))
+    if state is not None:
+        state = copy.deepcopy(state)  # snapshot: callers may hold older versions
+        if not isinstance(state.get("buildings") or [], list):
+            state = None  # malformed snapshot: fall back to a fresh fetch
+    if state is None:
+        state = _town_state(god.state(code))
     if state is None:
         return LoopResult("error", message="could not read the town state from the God")
     emit(json.dumps({"event": "plan_start", "day": state.get("day"),

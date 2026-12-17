@@ -36,9 +36,9 @@ except ImportError:
 from fetch_users_ping import track_shipmas_user
 from god_client import GodClient
 from llm_client import complete_sync, resolve_llm_config
-from normalise import normalise_letter, parse_plan_expression, render_plan
+from normalise import expr_to_string, normalise_letter, parse_plan_expression, render_plan, shift_tree_for_additions
 from pairing import PAIRINGS, Binding
-from town_loop import run_plan
+from town_loop import _town_state, run_plan
 
 logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(name)s: %(message)s")
 LOGGER = logging.getLogger("shipmas.fetch_agent")
@@ -396,10 +396,11 @@ def _remember_pending_plan(sender: str, tree: dict[str, Any], canonical_plan: st
 
 
 def _run_town_plan(code: str, tree: dict[str, Any], sender: str,
-                   canonical_plan: str = "", log: Any | None = None) -> dict[str, Any]:
+                   canonical_plan: str = "", log: Any | None = None,
+                   state: dict[str, Any] | None = None) -> dict[str, Any]:
     """Run the live build loop and shape the player's reply."""
     emit = log.info if log is not None else (lambda message: LOGGER.debug(message))
-    loop = run_plan(GOD, code, tree, log=log)
+    loop = run_plan(GOD, code, tree, log=log, state=state)
     emit(json.dumps({"event": "plan_result", "status": loop.status,
                      "plan": canonical_plan, "commands": loop.executed,
                      "message": loop.message, "warnings": loop.warnings},
@@ -505,10 +506,28 @@ def run_god_task(user_text: str, *, sender: str, log: Any | None = None) -> dict
     if ledger is not None:
         save_pairing_budget(sender, ledger)
     if normalised.get("op") == "plan_town":
+        meta = normalised.get("meta") or {}
+        tree = normalised["tree"]
+        plan = str(normalised.get("plan") or "")
+        start_state = None
+        if (meta.get("intent") or "add") == "add":
+            # additive wish (the default): bake the town's current counts
+            # into the tree so the planner's totals become "3 more", not
+            # "already have 3"
+            start_state = _town_state(GOD.state(code))
+            if start_state is not None:
+                placed: dict[str, int] = {}
+                for building in start_state.get("buildings") or []:
+                    kind = building.get("kind")
+                    if kind:
+                        placed[kind] = placed.get(kind, 0) + 1
+                tree = shift_tree_for_additions(tree, placed)
+                plan = expr_to_string(tree)
         emit(json.dumps({"event": "normalised", "wish": command_text,
-                         "plan": normalised.get("plan")}, ensure_ascii=False))
-        return _run_town_plan(code, normalised["tree"], sender,
-                              canonical_plan=str(normalised.get("plan") or ""), log=log)
+                         "intent": meta.get("intent") or "add",
+                         "plan": plan}, ensure_ascii=False))
+        return _run_town_plan(code, tree, sender,
+                              canonical_plan=plan, log=log, state=start_state)
     # chat, LLM hiccups, exhausted budget: direct God proxy as before
 
     try:

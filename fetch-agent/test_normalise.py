@@ -136,6 +136,62 @@ class NormaliseLetterTests(unittest.TestCase):
         self.assertEqual(req["plan"], "((build_house times 3) and build_market)")
         self.assertEqual(req["tree"]["t"], "par")
 
+    def test_additive_marker_sets_intent(self) -> None:
+        # explicit "more/additional" in the player's words forces "add",
+        # even when the LLM emitted a plain expression
+        with patch("normalise._llm_text_call", return_value=("(build_house times 3)", 30)):
+            req = normalise.normalise_letter("build additional 3 houses")
+        self.assertEqual(req["meta"]["intent"], "add")
+        self.assertEqual(req["plan"], "(build_house times 3)")  # unshifted here
+
+    def test_add_prefix_expression_sets_intent(self) -> None:
+        # the LLM's own "add" prefix marks a command that extends the town
+        with patch("normalise._llm_text_call", return_value=("add (build_house times 3)", 30)):
+            req = normalise.normalise_letter("build 3 houses")
+        self.assertEqual(req["meta"]["intent"], "add")
+        self.assertEqual(req["plan"], "(build_house times 3)")  # prefix stripped
+
+    def test_total_prefix_marks_explicit_spec(self) -> None:
+        # ONLY explicit town-spec phrasing gets totals semantics
+        with patch("normalise._llm_text_call",
+                   return_value=("total ((build_house times 10) and build_church)", 40)):
+            req = normalise.normalise_letter("Dear Artificial God, my town should have 10 houses and a church.")
+        self.assertEqual(req["meta"]["intent"], "total")
+        self.assertEqual(req["plan"], "((build_house times 10) and build_church)")
+
+    def test_plain_expression_defaults_to_additive(self) -> None:
+        # the new default: a wish without an explicit spec framing is
+        # additive — "we also need a market" builds one more
+        with patch("normalise._llm_text_call", return_value=("build_market", 20)):
+            req = normalise.normalise_letter("we also need a market")
+        self.assertEqual(req["meta"]["intent"], "add")
+
+    def test_command_without_markers_defaults_to_additive_in_normalise(self) -> None:
+        # normalise_letter alone cannot know the town: no markers and no
+        # LLM prefix -> the new additive default; the agent shifts when it
+        # has the state (see test_town_loop.AgentPlanFlowTests).
+        with patch("normalise._llm_text_call", return_value=("(build_house times 3)", 30)):
+            req = normalise.normalise_letter("build 3 houses")
+        self.assertEqual(req["meta"]["intent"], "add")
+
+    def test_shift_tree_for_additions(self) -> None:
+        placed = {"house": 3, "dock": 1, "fishboat": 3}
+        tree = normalise.parse_plan_expression(
+            "((build_house times 3) and (build_boat times (2 to 3)) and build_dock "
+            "and (unknown \"a dragon\")) then (next_day times 2)"
+        )
+        shifted = normalise.shift_tree_for_additions(tree, placed)
+        # build leaves grow by what the town already has; unknown/next_day unchanged
+        par = shifted["kids"][0]
+        self.assertEqual(par["kids"][0], {"t": "build", "kind": "house", "count": 6})
+        self.assertEqual(par["kids"][1],
+                         {"t": "build", "kind": "fishboat", "count": 1, "min": 5, "max": 6})
+        self.assertEqual(par["kids"][2], {"t": "build", "kind": "dock", "count": 2})
+        self.assertEqual(par["kids"][3], {"t": "unknown", "text": "a dragon"})
+        self.assertEqual(shifted["kids"][1], {"t": "next_day", "count": 2})
+        # the original tree is untouched
+        self.assertEqual(tree["kids"][0]["kids"][0]["count"], 3)
+
     def test_user_statement_house_then_dock_and_market_or_boats(self) -> None:
         """The user's exact statement. The LLM may emit mixed connectives;
         precedence must normalise it to the endorsed reading:

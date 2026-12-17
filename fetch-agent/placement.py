@@ -468,9 +468,9 @@ def _pick_seed(maps: dict[str, Any], state: dict[str, Any], kind: str, attempt: 
 
 # The response curve's reference (NO_AUTOPLACE v1.3): a FRACTION of the
 # plot's mean accumulated heat. After mean-normalisation the field's
-# average is exactly 1.0, so MIN_HEAT = 0.2 peaks the draw at squares
-# whose accumulated score is 20% of the plot's average.
-MIN_HEAT = 0.2
+# average is exactly 1.0, so MIN_HEAT = 0.1 peaks the draw at squares
+# whose accumulated score is 10% of the plot's average.
+MIN_HEAT = 0.1
 
 
 def heat_weight(x: float, min_score: float) -> float:

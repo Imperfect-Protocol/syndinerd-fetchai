@@ -31,10 +31,16 @@ class FakeGod:
         self.maps_broken: bool = False      # maps endpoint returns junk
         self.frozen: bool = False            # accept commands, change nothing
         self.state_broken: bool = False      # state endpoint returns junk
+        self.state_failures: int = 0         # fail the next N state fetches
+        self.state_calls: int = 0
         self.income: int = 74                # credits per "next day"
         self._buildings_map: list[int] = [0] * (48 * 48)
 
     def state(self, code: str) -> dict:
+        self.state_calls += 1
+        if self.state_failures > 0:
+            self.state_failures -= 1
+            return {}
         if self.state_broken:
             return {}
         return {"ok": True, "city": {"state": self.state_value}}
@@ -270,12 +276,12 @@ class AgentPlanFlowTests(unittest.TestCase):
         agent.PAIRINGS.bind(sender, Binding(code="0xabc123def4567890",
                                             town_name="Test Town", day=0, founded=True))
 
-    def _patch(self, god: FakeGod, tree: dict):
+    def _patch(self, god: FakeGod, tree: dict, meta: dict | None = None):
         import agent
         originals = (agent.GOD, agent.normalise_letter)
         agent.GOD = god
         agent.normalise_letter = lambda text, **kwargs: {
-            "op": "plan_town", "plan": "", "tree": tree, "meta": {}}
+            "op": "plan_town", "plan": "", "tree": tree, "meta": meta or {}}
         return originals
 
     def test_letter_runs_live_loop_and_replies_done(self) -> None:
@@ -320,6 +326,70 @@ class AgentPlanFlowTests(unittest.TestCase):
         self.assertNotEqual(houses[0], houses[1])
         self.assertTrue(all(BUILD_COORDS_RE.match(cmd) for cmd in houses))
         self.assertNotIn("user-resume", agent._pending_plans)
+
+    def test_additive_wish_builds_more_instead_of_rejecting(self) -> None:
+        # "build additional 3 houses" on a town that already has 3 houses:
+        # the player wants 3 MORE — the wish must not be rejected
+        import agent
+        god = FakeGod(FakeGod.town(buildings=[
+            {"kind": "town_hall", "complete": True, "id": 1, "i": 20, "j": 20, "rot": 0},
+            {"kind": "house", "complete": True}, {"kind": "house", "complete": True},
+            {"kind": "house", "complete": True},
+        ]))
+        tree = {"t": "build", "kind": "house", "count": 3}
+        originals = self._patch(god, tree, meta={"intent": "add"})
+        self._bind("user-additive")
+        try:
+            result = agent.run_god_task("build additional 3 houses", sender="user-additive")
+        finally:
+            agent.GOD, agent.normalise_letter = originals
+            agent.PAIRINGS.unbind("user-additive")
+        self.assertEqual(result["status"], "completed")
+        self.assertIn("Done - I ran 3 command(s)", result["text"])
+        houses = [cmd for cmd in god.commands if cmd.startswith("build house")]
+        self.assertEqual(len(houses), 3)
+        placed = sum(1 for b in god.state_value["buildings"] if b.get("kind") == "house")
+        self.assertEqual(placed, 6)  # 3 existing + 3 new
+
+    def test_total_wish_still_rejects_when_already_satisfied(self) -> None:
+        # a town SPEC (totals semantics, e.g. a letter) is satisfied by the
+        # existing 3 houses — the "already satisfies" reply stays correct
+        import agent
+        god = FakeGod(FakeGod.town(buildings=[
+            {"kind": "town_hall", "complete": True, "id": 1, "i": 20, "j": 20, "rot": 0},
+            {"kind": "house", "complete": True}, {"kind": "house", "complete": True},
+            {"kind": "house", "complete": True},
+        ]))
+        tree = {"t": "build", "kind": "house", "count": 3}
+        originals = self._patch(god, tree)  # no intent: totals (the letter default)
+        self._bind("user-total")
+        try:
+            result = agent.run_god_task("I would like my town to have 3 houses", sender="user-total")
+        finally:
+            agent.GOD, agent.normalise_letter = originals
+            agent.PAIRINGS.unbind("user-total")
+        self.assertEqual(result["status"], "completed")
+        self.assertIn("already satisfies that wish", result["text"])
+        self.assertEqual(god.commands, [])
+
+    def test_run_plan_uses_caller_provided_state(self) -> None:
+        god = FakeGod(FakeGod.town())
+        result = run_plan(god, "0xtest", {"t": "build", "kind": "house", "count": 1},
+                          state=god.state_value)
+        self.assertEqual(result.status, "done")
+        self.assertEqual(len(result.executed), 1)
+        self.assertEqual(god.state_calls, 1)  # initial fetch skipped: refresh only
+        # control: without the snapshot the loop fetches state first (2 calls),
+        # and a failing first fetch aborts with the usual message
+        god2 = FakeGod(FakeGod.town())
+        result2 = run_plan(god2, "0xtest", {"t": "build", "kind": "house", "count": 1})
+        self.assertEqual(result2.status, "done")
+        self.assertEqual(god2.state_calls, 2)
+        god3 = FakeGod(FakeGod.town())
+        god3.state_failures = 1
+        result3 = run_plan(god3, "0xtest", {"t": "build", "kind": "house", "count": 1})
+        self.assertEqual(result3.status, "error")
+        self.assertIn("could not read the town state", result3.message)
 
 
 if __name__ == "__main__":
