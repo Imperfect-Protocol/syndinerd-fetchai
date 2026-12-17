@@ -15,7 +15,7 @@ mkdir -p "$ROOT/dist"
 
 # Runtime files the hosted runner needs
 cd "$ROOT/fetch-agent"
-cp agent.py god_client.py llm_client.py fetch_users_ping.py "$ROOT/dist/"
+cp agent.py god_client.py llm_client.py fetch_users_ping.py pairing.py "$ROOT/dist/"
 cp docs/README.md "$ROOT/dist/README.md"
 cp pyproject.toml "$ROOT/dist/"
 

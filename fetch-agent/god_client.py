@@ -5,7 +5,6 @@ This module is a proxy only: no economy logic, no state, no numbers.
 Auth is sent via header and never logged.
 """
 
-from __future__ import annotations
 
 import json
 import os
@@ -20,7 +19,6 @@ class GodClient:
     def __init__(self) -> None:
         self.base = (os.environ.get("SYNDINERD_AGENT_URL") or "").rstrip("/")
         self.key = (os.environ.get("SYNDINERD_API_KEY") or "").strip()
-        self.default_code = (os.environ.get("SYNDINERD_CODE") or "").strip().lower()
 
     @property
     def configured(self) -> bool:

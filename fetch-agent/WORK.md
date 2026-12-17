@@ -1,0 +1,82 @@
+# WORK
+
+## agent-pairing-v2
+
+- **Who:** ASI:One (ASI:Work session, 2026-12-17)
+- **Started:** 2026-12-17
+- **Status:** Done
+- **Completed:** 2026-12-17
+- **Details:** [docs/AGENT_PAIRING.md](docs/AGENT_PAIRING.md)
+
+Agent-local commands handled before God routing, never proxied: `join 0x…`
+(also `pair`, and bare `code 0x…`/hex-only messages), `leave`, `whoami` —
+with an optional `@syndinerd` handle prefix stripped from any message.
+`join` validates via `GET /agent/identity?code=` then binds sender→code in
+the new `pairing.py` `PairingStore` (v1 in-memory seam; v1.1 Agent
+Storage); confirms with town name/day and only an **abbreviated** code
+(`0x1234...abcd`) — full codes are never echoed. Unknown code →
+in-character refusal, no binding. `SYNDINERD_CODE` is fallback only when
+no sender binding exists; ask-for-code copy now says `@syndinerd join
+0x…` (code from SyndiNERD console). Duplicate `reset_state()` removed
+(pairs with agent-hygiene). Verification: 14 smoke tests OK (5 pairing
+tests incl. handle-prefix, no-full-code-echo, unknown-code refusal,
+leave/whoami); no key/code logging.
+
+**Follow-up (same day, live-agent finding):** hosted runners reset
+globals between invocations, so in-memory pairings died between messages
+(join worked, next command forgot the town). Added Agent Storage
+persistence: `load_persisted_pairing()` rehydrates the sender's binding
+from `ctx.storage` before each message, `persist_pairing()` saves/clears
+it after. `SYNDINERD_CODE` fully removed (no default town anywhere —
+unpaired senders get the pair prompt immediately). 15 smoke tests OK incl.
+the reset-survival round-trip.
+
+Agent-local commands (handle before God routing): `join <0x...>`, `leave`, `whoami` (also accept `@syndinerd join 0x...`). `join` validates via `GET /agent/identity?code=`; binds sender->code in memory; confirms with town name/day but NEVER echoes the full code (abbreviate). Unknown/unauthorised -> in-character refusal, no binding. `leave` clears binding. `whoami` reports bound town or "not paired". `SYNDINERD_CODE` is fallback only when no sender binding exists. Add a storage seam (v1 in-memory; v1.1 Agent Storage). Update ask-for-code copy to: "say `@syndinerd join 0x...` (code from SyndiNERD console)". No key/code logging.
+
+## llm-normalise-town-request
+
+- **Who:** fetch-ai coding session (Big Pickle)
+- **Started:** 2026-12-17
+- **Status:** Done
+- **Details:** [docs/LLM_REVOICING.md](docs/LLM_REVOICING.md)
+
+Added `fetch-agent/normalise.py` with `normalise_letter()` using the **LLM as the normaliser** (Nebius/OpenAI-compatible JSON-mode call). System prompt is minimal: it lists only the allowed normalised tokens (`op`: `plan_town|chat`; `kind`: `town_hall, house, dock, fishboat, market, church, yard, car_park, unknown`) and includes a few synonym examples (marked as examples only). LLM is responsible for translating user wording/synonyms into those tokens. Python only validates/coerces the returned JSON shape for safety (no synonym mapping/heuristic parsing). Unknown/non-token kinds become `{kind:"unknown",...,verbatim}`. Placement hints preserved as advisory entries. Timeout capped (`min(LLM_TIMEOUT_SECONDS,10)`). Failure ladder: parse/validate fail -> one repair retry (error fed back) -> structured error. If LLM not configured, returns clear `llm_not_configured` error.
+
+Verification (using `.venv`): `.venv/bin/python -m py_compile fetch-agent/normalise.py fetch-agent/test_normalise.py` ✅; `PYTHONPATH=fetch-agent .venv/bin/python fetch-agent/test_normalise.py` ✅ (11 tests); `.venv/bin/python fetch-agent/test_smoke.py` ✅ (11 tests, OK; existing ResourceWarning noise from uagents/asyncio cleanup).
+
+Follow-up: wire `normalise_letter()` into `agent.py` plan_town flow (see `town-planner-loop`); add optional re-voice that preserves numbers/names/days verbatim (default verbatim).
+
+## town-planner-graph
+
+- **Who:** (fetch-ai coding session)
+- **Started:** 2026-12-17
+- **Status:** Planned
+- **Details:** [docs/TOWN_PLANNER.md](docs/TOWN_PLANNER.md)
+
+New pure `planner.py` in agent (no I/O, no LLM). Planner lives in agent, NOT in God/Convex. Graph data mirrors `god.ts` (single source in agent, verify against god.ts): hard prereqs (town_hall first; house/dock/yard/market/church/car_park require town_hall; fishboat requires dock and fishboats < 4*docks) + costs/buildDays. Soft gate (policy): defer market/yard/dock until house_count >= 3. Functions: `derive_state(state_json, identity_json)` (founded, credits, day, placed/complete counts, population total/employed), `remaining_wishlist(request, state)`, `valid_moves(state, remaining, graph)`, `pick_next(moves)` deterministic tie-break: dock, yard, fishboat, market, house, car_park, church, town_hall; then lower cost; then request order. No RNG.
+
+## town-planner-loop
+
+- **Who:** (fetch-ai coding session)
+- **Started:** 2026-12-17
+- **Status:** Planned
+- **Details:** [docs/TOWN_PLANNER.md](docs/TOWN_PLANNER.md)
+
+Wire normalise+planner in `agent.py`. Flow: resolve sender code (join binding > remembered > SYNDINERD_CODE fallback) else ask to join; local command -> handle; `op==chat` -> forward to God as today; `op==plan_town` -> loop. Loop: GET /agent/state -> derive state (buildings complete/in-progress, counts, pop employed/total, credits, day, founded) -> remaining wishlist -> valid_moves -> pick next (or `advance day` when credit-blocked) -> POST /agent command (God validates/auto-places) -> refresh state before next iteration. On ANY problem (God rejection, HTTP/transport error, unexpected/missing response, invalid state): EXIT loop immediately and reply `Sorry, unfortunately there was some issues.... <explain step + reason>...` (no blind retry, no continue). SLA budget <15s; if truncated return progress + "say continue". Never log key/code.
+
+## agent-hygiene
+
+- **Who:** ASI:One (ASI:Work session, 2026-12-17)
+- **Started:** 2026-12-17
+- **Status:** Done
+- **Completed:** 2026-12-17
+
+Duplicate `reset_state()` removed (the surviving one also clears the
+pairing store). `city_commander.py` deleted — nothing referenced it.
+`.env.example` and `README.md` copy aligned to the join flow
+(`SYNDINERD_CODE` documented as optional fallback only; `@syndinerd join
+0x…` as the pairing method). Hosted-mode fixes kept intact. Verified:
+py_compile clean across all 8 modules, 14 smoke tests OK, and a live
+end-to-end check against the real God — `@syndinerd join <real code>`
+returned "Paired with **Merry Shipmas** (day 93)" with the code abbreviated
+to `0x33fe...fcac`; unpaired `whoami` reports the default-town fallback.

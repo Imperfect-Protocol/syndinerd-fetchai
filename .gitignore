@@ -9,3 +9,5 @@ __pycache__/
 dist/
 .DS_Store
 data/*.json
+private_keys.json
+

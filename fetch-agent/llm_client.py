@@ -5,7 +5,6 @@ OPENAI_API_KEY / OPENAI_MODEL for Fetch-only builders. Never hardcodes retired
 Nebius models and enforces a hard HTTP timeout.
 """
 
-from __future__ import annotations
 
 import json
 import os

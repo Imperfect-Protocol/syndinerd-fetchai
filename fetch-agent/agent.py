@@ -10,10 +10,10 @@ Features:
 - Proxies commands to the SyndiNERD God HTTP API (deterministic economy lives server-side)
 """
 
-from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import os
 import re
@@ -34,6 +34,7 @@ except ImportError:
 
 from fetch_users_ping import track_shipmas_user
 from god_client import GodClient
+from pairing import PAIRINGS, Binding
 from llm_client import complete_sync, resolve_llm_config
 
 logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(name)s: %(message)s")
@@ -43,8 +44,10 @@ GOD = GodClient()
 _CODE_RE = re.compile(r"\b(0x[0-9a-fA-F]{8,64})\b")
 _CODE_ONLY_RE = re.compile(r"^\s*(?:use\s+)?code\s*:?\s*(0x[0-9a-fA-F]{8,64})\s*$", re.IGNORECASE)
 _HEX_ONLY_RE = re.compile(r"^\s*(0x[0-9a-fA-F]{8,64})\s*$")
-_SENDER_CODES: dict[str, str] = {}
-
+_HANDLE_PREFIX_RE = re.compile(r"^\s*@[a-z0-9_.-]+\s+", re.IGNORECASE)
+_JOIN_RE = re.compile(r"^\s*(?:join|pair)\s+(0x[0-9a-fA-F]{8,64})\s*$", re.IGNORECASE)
+_LEAVE_RE = re.compile(r"^\s*leave\s*$", re.IGNORECASE)
+_WHOAMI_RE = re.compile(r"^\s*whoami\s*$", re.IGNORECASE)
 
 _PLACEHOLDER_SEEDS = {
     "",
@@ -115,18 +118,12 @@ def _append_history(sender: str, user_text: str, reply_text: str) -> None:
 
 def reset_history() -> None:
     _CONVERSATION_HISTORY.clear()
-    _SENDER_CODES.clear()
 
 
 def reset_state() -> None:
-    """Test helper: clear conversation memory and sender-code bindings."""
+    """Test helper: clear conversation memory, pairings and code bindings."""
     reset_history()
-    _SENDER_CODES.clear()
-
-
-def reset_state() -> None:
-    """Test helper: clear conversation memory and sender-code bindings."""
-    reset_history()
+    PAIRINGS.reset()
 
 
 def extract_user_text(content_items: Sequence[object]) -> str:
@@ -165,37 +162,180 @@ def format_structured_reply(
     return "\n".join(lines)
 
 
-def remember_sender_code(sender: str, code: str) -> str:
-    clean = (code or "").strip().lower()
-    if sender and clean:
-        _SENDER_CODES[sender] = clean
+def strip_handle_prefix(text: str) -> str:
+    """Drop a leading '@handle ' so `@syndinerd join 0x…` reads as `join 0x…`."""
+    return _HANDLE_PREFIX_RE.sub("", text, count=1)
+
+
+def abbreviate_code(code: str) -> str:
+    """0x1234567890abcdef -> 0x1234...cdef — never echo the full code."""
+    clean = (code or "").strip()
+    if len(clean) > 12:
+        return f"{clean[:6]}...{clean[-4:]}"
     return clean
 
 
+def match_local_command(text: str) -> tuple[str, str | None] | None:
+    """Agent-local commands, handled before God routing and never proxied."""
+    join_match = _JOIN_RE.match(text) or _CODE_ONLY_RE.match(text) or _HEX_ONLY_RE.match(text)
+    if join_match:
+        return ("join", join_match.group(1))
+    if _LEAVE_RE.match(text):
+        return ("leave", None)
+    if _WHOAMI_RE.match(text):
+        return ("whoami", None)
+    return None
+
+
+def _run_join(sender: str, code: str | None) -> dict[str, Any]:
+    """Validate a town code via the God's identity endpoint, then bind it."""
+    clean = (code or "").strip().lower()
+    if not GOD.configured:
+        return {
+            "text": "I can't reach the God right now (agent not configured). Ask the operator to set SYNDINERD_AGENT_URL and SYNDINERD_API_KEY.",
+            "actions": ["Retry `join 0x…` once the agent is configured."],
+            "model": "syndinerd-agent",
+            "status": "not_configured",
+        }
+    try:
+        res = GOD.identity(clean)
+    except Exception as exc:
+        LOGGER.warning("identity request failed: %s", type(exc).__name__)
+        res = {"error": "unreachable"}
+    err = str((res or {}).get("error") or "") if isinstance(res, dict) else "unreachable"
+    if err:
+        if "unknown" in err:
+            return {
+                "text": "That code doesn't match a town. Open your town at syndinerd.imperfectprotocol.ie — the console shows your pairing code as `@syndinerd join 0x…`.",
+                "actions": ["Copy the `join 0x…` line from the SyndiNERD console.", "Send it here exactly as shown."],
+                "model": "syndinerd-agent",
+                "status": "unknown_code",
+            }
+        if "unauthorized" in err:
+            return {
+                "text": "The God refused my server key, so I can't validate codes right now. This is an agent-side fault — the operator must fix SYNDINERD_API_KEY.",
+                "actions": ["Retry `join 0x…` later."],
+                "model": "syndinerd-agent",
+                "status": "unauthorized",
+            }
+        return {
+            "text": "I couldn't validate that code just now — the God didn't answer. Try `join 0x…` again in a moment.",
+            "actions": ["Retry `join 0x…`."],
+            "model": "syndinerd-agent",
+            "status": "god_unreachable",
+        }
+    binding = Binding(
+        code=clean,
+        town_name=str(res.get("playerName") or "your town"),
+        day=int(res.get("day") or 0),
+        founded=bool(res.get("founded")),
+    )
+    PAIRINGS.bind(sender, binding)
+    founded_hint = "" if binding.founded else " The town is not founded yet — start with `build town hall`."
+    return {
+        "text": (
+            f"Paired with **{binding.town_name}** (day {binding.day})."
+            f" Your code ({abbreviate_code(clean)}) stays between us.{founded_hint}"
+        ),
+        "actions": ["`status` for the ledger.", "`build town hall` on a fresh map."],
+        "model": "syndinerd-agent",
+        "status": "paired",
+    }
+
+
+def _run_leave(sender: str, _code: str | None = None) -> dict[str, Any]:
+    had = PAIRINGS.unbind(sender)
+    return {
+        "text": "Unpaired. Send `join 0x…` to command a town." if had else "You weren't paired with a town.",
+        "actions": ["`join 0x…` to pair a town."],
+        "model": "syndinerd-agent",
+        "status": "unpaired" if had else "not_paired",
+    }
+
+
+def _run_whoami(sender: str, _code: str | None = None) -> dict[str, Any]:
+    binding = PAIRINGS.get(sender)
+    if binding:
+        founded_hint = "" if binding.founded else " (not founded yet — `build town hall` first)"
+        return {
+            "text": f"You are commanding **{binding.town_name}** (day {binding.day}, code {abbreviate_code(binding.code)}){founded_hint}.",
+            "actions": ["`status` for the ledger.", "`leave` to unpair."],
+            "model": "syndinerd-agent",
+            "status": "completed",
+        }
+    return {
+        "text": "You are not paired with a town yet. Say `@syndinerd join 0x…` — the code is in the SyndiNERD console.",
+        "actions": ["Open your town at syndinerd.imperfectprotocol.ie.", "Send the `join 0x…` line shown in its console."],
+        "model": "syndinerd-agent",
+        "status": "not_paired",
+    }
+
+
+_LOCAL_HANDLERS = {
+    "join": _run_join,
+    "leave": _run_leave,
+    "whoami": _run_whoami,
+}
+
+
 def resolve_code(sender: str, user_text: str) -> str | None:
-    text = (user_text or "").strip()
-    code_match = _CODE_ONLY_RE.match(text) or _HEX_ONLY_RE.match(text) or _CODE_RE.search(text)
-    if code_match:
-        return remember_sender_code(sender, code_match.group(1))
-    remembered = _SENDER_CODES.get(sender, "").strip().lower()
-    if remembered:
-        return remembered
-    default_code = GOD.default_code
-    return default_code or None
+    """Only a paired sender has a code. Unpaired senders are asked to pair."""
+    binding = PAIRINGS.get(sender)
+    return binding.code if binding else None
 
 
-def _is_code_only_message(user_text: str) -> bool:
-    text = (user_text or "").strip()
-    return bool(_CODE_ONLY_RE.match(text) or _HEX_ONLY_RE.match(text))
+def _pairing_key(sender: str) -> str:
+    return f"syndinerd/pairing/{sender}"
+
+
+def load_persisted_pairing(storage: Any, sender: str) -> None:
+    """Hosted agents reset globals between invocations: rehydrate the
+    sender's binding from Agent Storage before handling a message."""
+    try:
+        data = storage.get(_pairing_key(sender))
+    except Exception as exc:
+        LOGGER.warning("pairing load failed: %s", type(exc).__name__)
+        return
+    if isinstance(data, dict) and data.get("code"):
+        PAIRINGS.bind(
+            sender,
+            Binding(
+                code=str(data["code"]),
+                town_name=str(data.get("town_name") or "your town"),
+                day=int(data.get("day") or 0),
+                founded=bool(data.get("founded")),
+            ),
+        )
+
+
+def persist_pairing(storage: Any, sender: str) -> None:
+    """Save (or clear) the sender's binding in Agent Storage after handling."""
+    key = _pairing_key(sender)
+    binding = PAIRINGS.get(sender)
+    try:
+        if binding:
+            storage.set(
+                key,
+                {
+                    "code": binding.code,
+                    "town_name": binding.town_name,
+                    "day": binding.day,
+                    "founded": binding.founded,
+                },
+            )
+        else:
+            storage.remove(key)
+    except Exception as exc:
+        LOGGER.warning("pairing persist failed: %s", type(exc).__name__)
 
 
 def _ask_for_code() -> dict[str, Any]:
     return {
         "text": (
-            "Tell me your SyndiNERD town code (the 0x… value from the game navbar) "
-            "and I'll command your town. Example: `code 0x9818a6b713b10b09`"
+            "Pair your town first — the pairing line "
+            "is shown in the game console at syndinerd.imperfectprotocol.ie."
         ),
-        "actions": ["Paste your town code (0x...).", "Then ask for `status` or tell me what to build."],
+        "actions": ["Open your town and copy the `join 0x…` line from its console.", "Then ask for `status` or tell me what to build."],
         "model": "syndinerd-god",
         "status": "needs_code",
     }
@@ -235,8 +375,8 @@ def run_god_task(user_text: str, *, sender: str) -> dict[str, Any]:
     """Proxy a command to the SyndiNERD God. Economy is deterministic server-side."""
     if not GOD.configured:
         return {
-            "text": "SyndiNERD God is not configured. Set SYNDINERD_AGENT_URL and SYNDINERD_API_KEY (and optionally SYNDINERD_CODE).",
-            "actions": ["Set SYNDINERD_AGENT_URL + SYNDINERD_API_KEY in .env.", "Then send your town code and a command like `status`."],
+            "text": "SyndiNERD God is not configured. Set SYNDINERD_AGENT_URL and SYNDINERD_API_KEY on the agent.",
+            "actions": ["Set SYNDINERD_AGENT_URL + SYNDINERD_API_KEY in the agent's environment.", "Then `join 0x…` and send a command like `status`."],
             "model": "syndinerd-god",
             "status": "not_configured",
         }
@@ -245,7 +385,7 @@ def run_god_task(user_text: str, *, sender: str) -> dict[str, Any]:
     if not code:
         return _ask_for_code()
 
-    command_text = "status" if _is_code_only_message(user_text) else (user_text or "").strip()
+    command_text = (user_text or "").strip()
     try:
         res = GOD.command(code, command_text)
     except Exception as exc:
@@ -261,9 +401,6 @@ def run_god_task(user_text: str, *, sender: str) -> dict[str, Any]:
         return _god_error_result(str(res.get("error")))
 
     reply = str((res or {}).get("reply") or "").strip() if isinstance(res, dict) else ""
-    if _is_code_only_message(user_text):
-        prefix = "Code linked. "
-        reply = prefix + reply if reply else prefix + "Ask for `status` or tell me what to build."
     if not reply:
         reply = "The God was silent. Try `status`."
 
@@ -282,11 +419,15 @@ async def run_specialist_task(
     sender: str = "local-tester",
 ) -> dict:
     """
-    Proxy the request to the SyndiNERD God. Kept async with the same name/signature
-    shape so the handler stays simple; history is intentionally not sent (God is stateless
-    per command and the code selects the town).
+    Route a message: agent-local commands first (join/leave/whoami, never
+    proxied), then the God proxy. `@handle` prefixes are stripped either way.
     """
-    return await asyncio.to_thread(run_god_task, user_text, sender=sender)
+    text = strip_handle_prefix((user_text or "").strip())
+    local = match_local_command(text)
+    if local:
+        kind, arg = local
+        return await asyncio.to_thread(_LOCAL_HANDLERS[kind], sender, arg)
+    return await asyncio.to_thread(run_god_task, text, sender=sender)
 
 
 async def handle_user_query(
@@ -420,16 +561,23 @@ def create_uagent():
         if not user_text:
             return
 
-        # 3. Non-blocking Merry Shipmas usage ping (only for real user text messages)
+        # 3. Rehydrate this sender's pairing from Agent Storage (hosted
+        #    runners reset globals between invocations).
+        load_persisted_pairing(ctx.storage, sender)
+
+        # 4. Non-blocking Merry Shipmas usage ping (only for real user text messages)
         track_shipmas_user(sender)
         ctx.logger.info(f"Handling inbound text ({len(user_text)} chars)")
 
-        # 4. Run specialist workflow under the hard <15s SLA guard
+        # 5. Run specialist workflow under the hard <15s SLA guard
         reply_text = await handle_user_query(
             user_text,
             sender=sender,
             track_usage=False,  # Already tracked in step 3
         )
+
+        # 6. Persist the (possibly new or cleared) pairing for next invocation
+        persist_pairing(ctx.storage, sender)
 
         await ctx.send(
             sender,

@@ -2,13 +2,13 @@
 
 Minimal Python uAgents / Agentverse starter for the **Get your agent hired** challenge.
 
-This agent is a **proxy/voice for the SyndiNERD Artificial God**: it forwards chat commands to the SyndiNERD God HTTP API (`/agent`) and returns the God's deterministic reply. It does **not** compute economy numbers locally (the retired `city_commander.py` is not on the path).
+This agent is a **proxy/voice for the SyndiNERD Artificial God**: it forwards chat commands to the SyndiNERD God HTTP API (`/agent`) and returns the God's deterministic reply. It does **not** compute economy numbers locally.
 
-The starter acknowledges Chat Protocol messages immediately, enforces a 15-second reply deadline with a clean fallback, keeps bounded per-sender town-code memory for multi-turn follow-ups, and sends a non-blocking server-side telemetry ping with a project-keyed `hashed_person_id` only on real user text turns (never on empty session control frames and never sending raw agent addresses).
+The starter acknowledges Chat Protocol messages immediately, enforces a 15-second reply deadline with a clean fallback, pairs each sender to a town with `@syndinerd join 0x…` (validated against the God's identity endpoint; `join`/`leave`/`whoami` are agent-local commands), and sends a non-blocking server-side telemetry ping with a project-keyed `hashed_person_id` only on real user text turns (never on empty session control frames and never sending raw agent addresses).
 
 ## Registration checklist
 
-- [ ] Copy `.env.example` to `.env`, generate a unique `AGENT_SEED` (`python3 -c "import secrets; print(secrets.token_hex(24))"`), and set `SYNDINERD_AGENT_URL` + `SYNDINERD_API_KEY` (and optionally `SYNDINERD_CODE`).
+- [ ] Copy `.env.example` to `.env`, generate a unique `AGENT_SEED` (`python3 -c "import secrets; print(secrets.token_hex(24))"`), and set `SYNDINERD_AGENT_URL` + `SYNDINERD_API_KEY` (`SYNDINERD_CODE` is an optional single-town fallback).
 - [ ] Run `python3 register_stub.py` to print your `agent1q...` address and canonical Agentverse profile URL.
 - [ ] Start `python3 agent.py`, open the **Agent Inspector** URL printed in your terminal, and click **Connect -> Mailbox** with [Chat Protocol enabled](https://docs.agentverse.ai/documentation/getting-started/enable-chat-protocol).
 - [ ] Add a clear **Agentverse Profile README / description** so ASI:One discovers and indexes your agent early.
@@ -18,7 +18,7 @@ The starter acknowledges Chat Protocol messages immediately, enforces a 15-secon
 ## SyndiNERD wiring
 
 - The agent calls `POST $SYNDINERD_AGENT_URL/agent` with header `Authorization: Bearer $SYNDINERD_API_KEY` and JSON `{ "code": "<0x...>", "command": "<text>" }`.
-- The town code is a capability (the 0x… code from the SyndiNERD navbar). Set `SYNDINERD_CODE` for a single-town agent, or have a user send `code 0x...` in chat to bind it per sender.
+- The town code is a capability (the 0x… code from the SyndiNERD console). Players bind themselves in chat: `@syndinerd join 0x…`. Unpaired senders are told to pair before any game command runs; there is no default town.
 - The agent never logs the API key or full code, and never computes economy numbers. The God (Convex) is the only authority.
 
 > **Keep your agent online for peer tests and judging:** A local `AGENT_MAILBOX=true` process stops replying when your laptop sleeps. Deploy this folder to Railway, Render, Fly.io, or Agentverse Hosted once your local test passes.

@@ -22,6 +22,16 @@ class _MockServer:
     def __init__(self) -> None:
         self.ingest_calls: list[dict] = []
         self.god_calls: list[dict] = []
+        self.identity_calls: list[dict] = []
+        self.identity_response: dict = {
+            "ok": True,
+            "code": "0xabc123def456",
+            "playerName": "Merry Shipmas",
+            "day": 3,
+            "founded": True,
+            "credits": 10443,
+            "population": 24,
+        }
         self.god_response: dict = {
             "ok": True,
             "reply": "Day 3. Treasury: 10443 credits. Population 4. Fish 0.",
@@ -77,12 +87,18 @@ class _MockServer:
                 self._send_json(404, {"error": "not_found"})
 
             def do_GET(self) -> None:
-                if self.path.startswith("/agent/state") or self.path.startswith("/agent/identity"):
+                if self.path.startswith("/agent/identity"):
+                    parent.identity_calls.append({"path": self.path, "auth": self.headers.get("Authorization")})
+                    if "0xbad" in self.path:
+                        self._send_json(404, {"error": "unknown code"})
+                    else:
+                        self._send_json(200, parent.identity_response)
+                    return
+                if self.path.startswith("/agent/state"):
                     parent.god_calls.append({"path": self.path, "auth": self.headers.get("Authorization")})
                     self._send_json(200, {"ok": True, "city": {"state": {"day": 3, "credits": 10443}}})
                     return
                 self._send_json(404, {"error": "not_found"})
-
         self._server = HTTPServer(("127.0.0.1", 0), Handler)
         self.base_url = f"http://127.0.0.1:{self._server.server_address[1]}"
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
@@ -100,7 +116,7 @@ class FetchAgentSmokeTests(unittest.TestCase):
         self._orig_env = dict(os.environ)
         os.environ["SYNDINERD_AGENT_URL"] = self.mock.base_url
         os.environ["SYNDINERD_API_KEY"] = "test-god-key"
-        os.environ["SYNDINERD_CODE"] = "0xabc123def456"
+        os.environ.pop("SYNDINERD_CODE", None)  # no default town, ever
         os.environ["MS_USERS_ENDPOINT"] = f"{self.mock.base_url}/api/v1/public/users"
         os.environ["MS_PROJECT_ID"] = "proj_fetch_smoke"
         os.environ["MS_INGEST_KEY"] = "test-ingest-key"
@@ -117,6 +133,8 @@ class FetchAgentSmokeTests(unittest.TestCase):
 
     def test_end_to_end_query_proxies_to_god_and_pings(self) -> None:
         sender = "agent1qtestuser0001"
+        # pair the sender first (as a real player would)
+        agent.PAIRINGS.bind(sender, agent.Binding(code="0xabc123def456", town_name="Merry Shipmas", day=3, founded=True))
         reply = asyncio.run(
             agent.handle_user_query(
                 "status",
@@ -148,35 +166,95 @@ class FetchAgentSmokeTests(unittest.TestCase):
             },
         )
 
-    def test_code_only_message_binds_and_fetches_status(self) -> None:
-        os.environ.pop("SYNDINERD_CODE", None)
+    def test_join_binds_sender_and_routes_followups(self) -> None:
         reply = asyncio.run(
             agent.handle_user_query(
-                "code 0xabc123def456",
-                sender="agent1qbind",
+                "@syndinerd join 0xabc123def456",
+                sender="agent1qpair",
                 sla_seconds=5.0,
                 track_usage=False,
             )
         )
-        self.assertIn("Code linked", reply)
-        self.assertEqual(len(self.mock.god_calls), 1)
-        self.assertEqual(self.mock.god_calls[0]["body"]["command"], "status")
+        self.assertIn("Paired with **Merry Shipmas**", reply)
+        self.assertEqual(len(self.mock.identity_calls), 1)
+        self.assertEqual(len(self.mock.god_calls), 0)  # join never proxies to the God
 
-        # follow-up uses remembered code
-        asyncio.run(agent.handle_user_query("advance day", sender="agent1qbind", sla_seconds=5.0, track_usage=False))
-        self.assertEqual(len(self.mock.god_calls), 2)
-        self.assertEqual(self.mock.god_calls[1]["body"]["code"], "0xabc123def456")
-        self.assertEqual(self.mock.god_calls[1]["body"]["command"], "advance day")
+        # follow-up game command uses the bound code
+        asyncio.run(agent.handle_user_query("advance day", sender="agent1qpair", sla_seconds=5.0, track_usage=False))
+        self.assertEqual(len(self.mock.god_calls), 1)
+        self.assertEqual(self.mock.god_calls[0]["body"]["code"], "0xabc123def456")
+        self.assertEqual(self.mock.god_calls[0]["body"]["command"], "advance day")
+
+    def test_whoami_reports_town_without_echoing_full_code(self) -> None:
+        asyncio.run(agent.handle_user_query("@syndinerd join 0xabc123def456", sender="agent1qwho", sla_seconds=5.0, track_usage=False))
+        reply = asyncio.run(agent.handle_user_query("whoami", sender="agent1qwho", sla_seconds=5.0, track_usage=False))
+        self.assertIn("**Merry Shipmas**", reply)
+        self.assertNotIn("0xabc123def456", reply)  # full code is never echoed
+
+    def test_join_unknown_code_refuses_without_binding(self) -> None:
+        reply = asyncio.run(
+            agent.handle_user_query("join 0xbad0000bad", sender="agent1qbad", sla_seconds=5.0, track_usage=False)
+        )
+        self.assertIn("doesn't match a town", reply.lower())
+        # no binding: a follow-up command does not use the bad code
+        asyncio.run(agent.handle_user_query("status", sender="agent1qbad", sla_seconds=5.0, track_usage=False))
+        last = self.mock.god_calls[-1]["body"]["code"] if self.mock.god_calls else None
+        self.assertNotEqual(last, "0xbad0000bad")
+
+    def test_pairing_survives_hosted_global_reset(self) -> None:
+        class FakeStorage:
+            """Mimics ctx.storage: the only state that survives invocation resets."""
+
+            def __init__(self) -> None:
+                self.kv: dict[str, dict] = {}
+
+            def get(self, key: str):
+                return self.kv.get(key)
+
+            def set(self, key: str, value: dict) -> None:
+                self.kv[key] = value
+
+            def remove(self, key: str) -> None:
+                self.kv.pop(key, None)
+
+        storage = FakeStorage()
+        sender = "agent1qpersist"
+
+        # invocation 1: join (fresh process, empty in-memory store)
+        asyncio.run(agent.handle_user_query("join 0xabc123def456", sender=sender, sla_seconds=5.0, track_usage=False))
+        agent.persist_pairing(storage, sender)
+        agent.PAIRINGS.reset()  # hosted runner drops globals after the invocation
+
+        # invocation 2: a game command must still use the paired code
+        agent.load_persisted_pairing(storage, sender)
+        asyncio.run(agent.handle_user_query("advance day", sender=sender, sla_seconds=5.0, track_usage=False))
+        self.assertEqual(len(self.mock.god_calls), 1)
+        self.assertEqual(self.mock.god_calls[0]["body"]["code"], "0xabc123def456")
+
+        # invocation 3: leave clears the persisted binding too
+        agent.load_persisted_pairing(storage, sender)
+        asyncio.run(agent.handle_user_query("leave", sender=sender, sla_seconds=5.0, track_usage=False))
+        agent.persist_pairing(storage, sender)
+        self.assertNotIn(agent._pairing_key(sender), storage.kv)
+        agent.PAIRINGS.reset()
+        agent.load_persisted_pairing(storage, sender)
+        self.assertIsNone(agent.PAIRINGS.get(sender))
+
+    def test_leave_clears_binding(self) -> None:
+        asyncio.run(agent.handle_user_query("join 0xabc123def456", sender="agent1qleave", sla_seconds=5.0, track_usage=False))
+        reply = asyncio.run(agent.handle_user_query("leave", sender="agent1qleave", sla_seconds=5.0, track_usage=False))
+        self.assertIn("Unpaired", reply)
+        reply2 = asyncio.run(agent.handle_user_query("whoami", sender="agent1qleave", sla_seconds=5.0, track_usage=False))
+        self.assertIn("not paired", reply2.lower())
 
     def test_missing_code_asks_user(self) -> None:
-        os.environ.pop("SYNDINERD_CODE", None)
-        agent.GOD = agent.GodClient()  # refresh default_code from env
         reply = asyncio.run(agent.handle_user_query("build a market", sender="agent1qnocode", track_usage=False))
-        self.assertIn("town code", reply.lower())
+        self.assertIn("join 0x", reply.lower())
         self.assertIn("status: needs_code", reply)
         self.assertEqual(self.mock.god_calls, [])
 
     def test_unauthorized_is_reported_cleanly(self) -> None:
+        agent.PAIRINGS.bind("agent1qauth", agent.Binding(code="0xabc123def456", town_name="T", day=1, founded=True))
         self.mock.god_response = {"error": "unauthorized"}
         reply = asyncio.run(agent.handle_user_query("status", sender="agent1qauth", track_usage=False))
         self.assertIn("not accepted", reply.lower())
@@ -184,6 +262,7 @@ class FetchAgentSmokeTests(unittest.TestCase):
         self.assertNotIn("test-god-key", reply)
 
     def test_unknown_code_is_reported_cleanly(self) -> None:
+        agent.PAIRINGS.bind("agent1qbadcode", agent.Binding(code="0xabc123def456", town_name="T", day=1, founded=True))
         self.mock.god_response = {"error": "unknown code"}
         reply = asyncio.run(agent.handle_user_query("status", sender="agent1qbadcode", track_usage=False))
         self.assertIn("doesn't match a town", reply.lower())
@@ -232,6 +311,7 @@ class FetchAgentSmokeTests(unittest.TestCase):
         request.assert_called_once()
 
     def test_local_test_cli_does_not_track(self) -> None:
+        agent.PAIRINGS.bind("local-tester", agent.Binding(code="0xabc123def456", town_name="T", day=1, founded=True))
         output = io.StringIO()
         with (
             patch("sys.argv", ["agent.py", "--local-test", "status"]),
