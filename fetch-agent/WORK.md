@@ -427,3 +427,37 @@ merge, export, 49-sentinel), 20 town-loop tests; all suites green; dist
 rebuilt. Rendered check: the FakeGod fixture (unstamped indexmap) shows
 0.5 over open ground and 0 on the invalid borders; the live behaviour is
 driven by the real stamped bids.
+
+Follow-up (2026-12-18, same chapter, user-directed): the loop budget is now
+an ABSOLUTE TIME deadline — the request's entry timestamp (taken in
+handle_user_query) plus the reply SLA (AGENT_SLA_SECONDS, default 15)
+minus a 3-second safety margin (LOOP_MARGIN_SECONDS: the reply send plus
+one in-flight step must always fit inside the handler's SLA guard). The
+per-step budget (max_steps=50) and the fixed 6s time budget are gone:
+run_plan(god, code, tree, *, deadline, log, state) loops until
+time.monotonic() >= deadline or no more steps. The deadline threads from
+the handler through run_specialist_task -> run_god_task ->
+_run_town_plan -> run_plan (resumes get a fresh window). The budget
+result and the "say continue" resume flow are unchanged. Tests: the
+budget test rewritten to absolute-time semantics (a past deadline
+returns budget immediately with nothing sent; a live deadline finishes
+the wish) + a generous-deadline run; 21 town-loop tests; all suites
+green. MAX_RADIUS tuned 18 -> 12 (the user's call) — the map generation
+per step is back under ~1s.
+
+Follow-up (2026-12-18, same chapter, user-directed): the `continue` flow
+survives hosted invocations and cancels on any other message. The pending
+plan now PERSISTS in Agent Storage (the hosted runner resets globals
+between invocations — the budget reply promised `continue` but the next
+invocation started with an empty memory map, so `continue` fell through
+to the God as chat): load_persisted_plan rehydrates the wish tree before
+each message (alongside the pairing), persist_pending_plan mirrors the
+memory state at the end of every invocation (and removes the storage
+entry when the plan is finished/cancelled). Resume-word matching tolerates
+punctuation (`continue.`, ` Continue `, `go on!`) and gained `resume`.
+AND: any NON-resume message cancels the pending plan (memory + storage via
+the end-of-invocation mirror) — "if I don't say continue, and I say
+something else, then that should be cancelled". Tests: the hosted-reset
+continue flow (budget in invocation 1 → resume in invocation 2 with
+globals reset → the plan gone from storage after finishing) and the
+cancel flow; 24 town-loop tests; all suites green; dist rebuilt.

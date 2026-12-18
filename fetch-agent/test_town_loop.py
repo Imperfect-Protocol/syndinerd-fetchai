@@ -2,6 +2,7 @@
 
 import os
 import re
+import time
 import unittest
 from pathlib import Path
 
@@ -228,17 +229,27 @@ class TownLoopTests(unittest.TestCase):
         self.assertTrue(result.executed[0].startswith("build town hall at "))
         self.assertEqual(god.state_value["buildings"][0]["kind"], "town_hall")
 
-    def test_loop_budget_by_step_count_is_resumable(self) -> None:
+    def test_loop_budget_is_absolute_time_and_resumable(self) -> None:
         god = FakeGod(FakeGod.town())
-        result = run_plan(god, "0xtest", {"t": "build", "kind": "house", "count": 3},
-                          max_steps=2)
+        # a deadline already in the past: the loop returns the budget
+        # result immediately, without sending anything
+        result = run_plan(god, "0xtest", {"t": "build", "kind": "house", "count": 2},
+                          deadline=time.monotonic() - 1.0)
         self.assertEqual(result.status, "budget")
-        self.assertEqual(len(result.executed), 2)
-        self.assertTrue(all(cmd.startswith("build house at ") for cmd in result.executed))
-        # resume with the same tree: the state carries the progress
-        resumed = run_plan(god, "0xtest", {"t": "build", "kind": "house", "count": 3})
+        self.assertEqual(result.executed, [])
+        self.assertEqual(god.commands, [])
+        # resume with a live deadline: the same tree finishes
+        resumed = run_plan(god, "0xtest", {"t": "build", "kind": "house", "count": 2},
+                           deadline=time.monotonic() + 30.0)
         self.assertEqual(resumed.status, "done")
-        self.assertEqual(len(resumed.executed), 1)
+        self.assertEqual(len(resumed.executed), 2)
+
+    def test_loop_runs_until_the_deadline_or_done(self) -> None:
+        god = FakeGod(FakeGod.town())
+        # a generous deadline: the whole wish finishes before it expires
+        result = run_plan(god, "0xtest", {"t": "build", "kind": "house", "count": 2},
+                          deadline=time.monotonic() + 30.0)
+        self.assertEqual(result.status, "done")
 
     def test_loop_reports_stall_when_credits_stay_flat(self) -> None:
         god = FakeGod(FakeGod.town(credits=0, buildings=[
@@ -328,6 +339,122 @@ class AgentPlanFlowTests(unittest.TestCase):
         self.assertNotEqual(houses[0], houses[1])
         self.assertTrue(all(BUILD_COORDS_RE.match(cmd) for cmd in houses))
         self.assertNotIn("user-resume", agent._pending_plans)
+
+    def test_continue_survives_hosted_global_reset(self) -> None:
+        # the hosted runner resets globals between invocations: a budget
+        # truncation must persist its plan so the NEXT invocation's
+        # `continue` can resume it
+        import agent
+
+        class FakeStorage:
+            def __init__(self) -> None:
+                self.kv: dict[str, dict] = {}
+
+            def get(self, key: str):
+                return self.kv.get(key)
+
+            def set(self, key: str, value: dict) -> None:
+                self.kv[key] = value
+
+            def remove(self, key: str) -> None:
+                self.kv.pop(key, None)
+
+        class BudgetLoop:
+            """A run_plan stand-in: the first call truncates, the rest finish."""
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def __call__(self, god, code, tree, **kwargs):
+                from town_loop import LoopResult as LR
+                self.calls += 1
+                if self.calls == 1:
+                    return LR("budget", [], [], "reply budget reached part-way; say continue")
+                return LR("done", ["build house at 5 1 facing south"], [], "the wish is satisfied",
+                          day=1, credits=9000)
+
+        god = FakeGod(FakeGod.town())
+        tree = {"t": "build", "kind": "house", "count": 2}
+        stub_loop = BudgetLoop()
+        originals = (agent.GOD, agent.normalise_letter, agent.run_plan)
+        agent.GOD = god
+        agent.normalise_letter = lambda text, **kwargs: {
+            "op": "plan_town", "plan": "", "tree": tree, "meta": {"intent": "add"}}
+        agent.run_plan = stub_loop
+        storage = FakeStorage()
+        self._bind("user-persisted-continue")
+        try:
+            # invocation 1: the letter truncates on budget
+            first = agent.run_god_task("build 2 houses", sender="user-persisted-continue")
+            self.assertIn("say `continue`", first["text"])
+            agent.persist_pairing(storage, "user-persisted-continue")
+            agent.persist_pending_plan(storage, "user-persisted-continue")
+            agent.PAIRINGS.reset()
+            agent._pending_plans.clear()  # the hosted runner drops globals
+
+            # invocation 2: `continue` rehydrates the pairing and the plan
+            agent.load_persisted_pairing(storage, "user-persisted-continue")
+            agent.load_persisted_plan(storage, "user-persisted-continue")
+            second = agent.run_god_task("continue", sender="user-persisted-continue")
+            self.assertEqual(second["status"], "completed")
+            self.assertIn("Done", second["text"])
+            agent.persist_pending_plan(storage, "user-persisted-continue")
+            # the finished plan is gone from storage
+            self.assertNotIn(agent._plan_key("user-persisted-continue"), storage.kv)
+        finally:
+            agent.GOD, agent.normalise_letter, agent.run_plan = originals
+            agent.PAIRINGS.unbind("user-persisted-continue")
+            agent._pending_plans.clear()
+
+    def test_other_message_cancels_the_pending_plan(self) -> None:
+        # any non-resume message cancels a pending plan: memory AND the
+        # storage copy (persisted at the end of the invocation)
+        import agent
+
+        class FakeStorage:
+            def __init__(self) -> None:
+                self.kv: dict[str, dict] = {}
+
+            def get(self, key: str):
+                return self.kv.get(key)
+
+            def set(self, key: str, value: dict) -> None:
+                self.kv[key] = value
+
+            def remove(self, key: str) -> None:
+                self.kv.pop(key, None)
+
+        god = FakeGod(FakeGod.town())
+        tree = {"t": "build", "kind": "house", "count": 2}
+        originals = (agent.GOD, agent.normalise_letter)
+        agent.GOD = god
+        agent.normalise_letter = lambda text, **kwargs: {"op": "chat"}
+        storage = FakeStorage()
+        self._bind("user-cancel")
+        try:
+            agent._remember_pending_plan("user-cancel", tree, "some plan")
+            agent.persist_pending_plan(storage, "user-cancel")
+            self.assertIn(agent._plan_key("user-cancel"), storage.kv)
+            # a non-resume message: the plan is cancelled, the chat answers
+            result = agent.run_god_task("status", sender="user-cancel")
+            self.assertEqual(result["status"], "completed")
+            self.assertNotIn("user-cancel", agent._pending_plans)
+            agent.persist_pending_plan(storage, "user-cancel")
+            self.assertNotIn(agent._plan_key("user-cancel"), storage.kv)
+            # and a later `continue` has nothing to resume: it is plain chat
+            chat = agent.run_god_task("continue", sender="user-cancel")
+            self.assertNotIn("Done", chat.get("text", ""))
+        finally:
+            agent.GOD, agent.normalise_letter = originals
+            agent.PAIRINGS.unbind("user-cancel")
+            agent._pending_plans.clear()
+
+    def test_resume_words_tolerate_punctuation(self) -> None:
+        # "continue." / " Continue " / "go on!" all match the resume words
+        for message in ("continue.", " Continue ", "go on!", "keep going,", "resume"):
+            import agent
+            self.assertTrue(agent._resume_word(message), message)
+        self.assertFalse(agent._resume_word("continue the story"))
 
     def test_additive_wish_builds_more_instead_of_rejecting(self) -> None:
         # "build additional 3 houses" on a town that already has 3 houses:

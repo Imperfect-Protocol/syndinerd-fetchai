@@ -30,6 +30,7 @@ from typing import Any
 
 import placement
 from god_client import GodClient
+from llm_client import _float_env
 from planner import Planner
 from simulator import COMMAND_LABELS
 
@@ -204,17 +205,20 @@ def run_plan(
     code: str,
     tree: dict[str, Any],
     *,
-    max_steps: int = 50,
-    time_budget_seconds: float = 6.0,
+    deadline: float | None = None,
     log: Any | None = None,
     state: dict[str, Any] | None = None,
 ) -> LoopResult:
-    """Execute the wish tree against the live town, step by step.
+    """Execute the wish tree against the live town, step by step, until
+    the absolute time budget expires or no more steps remain.
 
-    `state` optionally provides a freshly read town snapshot (used when
-    the caller already fetched state to bake additive wishes into the
-    tree), so the loop starts from exactly that state instead of fetching
-    a second one."""
+    `deadline` is an absolute `time.monotonic()` timestamp (the request's
+    entry time plus the reply SLA, minus a safety margin, threaded from
+    the chat handler). When omitted the loop takes its own timestamp and
+    adds the SLA. `state` optionally provides a freshly read town snapshot
+    (used when the caller already fetched state to bake additive wishes
+    into the tree), so the loop starts from exactly that state instead of
+    fetching a second one."""
     # hosted ctx.logger has only single-string .info; no logger -> silent
     # (ctx.logger is the only logging channel — never stderr)
     emit = log.info if log is not None else (lambda message: None)
@@ -222,7 +226,8 @@ def run_plan(
     executed: list[str] = []
     warnings: list[str] = []
     seen: set[str] = set()
-    deadline = time.monotonic() + time_budget_seconds
+    if deadline is None:
+        deadline = time.monotonic() + _float_env("AGENT_SLA_SECONDS", 15.0)
 
     def note(step_warnings: list[str]) -> None:
         for warning in step_warnings:
@@ -250,7 +255,7 @@ def run_plan(
 
     while True:
         day, credits = snapshot(state)
-        if len(executed) >= max_steps or time.monotonic() >= deadline:
+        if time.monotonic() >= deadline:
             return LoopResult("budget", executed, warnings,
                               "reply budget reached part-way; say continue",
                               day=day, credits=credits)

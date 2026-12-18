@@ -432,7 +432,7 @@ def _pick_seed(maps: dict[str, Any], state: dict[str, Any], kind: str, attempt: 
 
 # The spatial heat/cold map constants (the specified pipeline).
 MAP_SIZE = 48
-MAX_RADIUS = 18
+MAX_RADIUS = 12
 NO_FEATURE_DISTANCE = 49
 
 HEAT_K = 6.0

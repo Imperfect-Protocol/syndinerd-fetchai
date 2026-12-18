@@ -40,6 +40,11 @@ from pairing import PAIRINGS, Binding
 from town_loop import _town_state, run_plan
 
 GOD = GodClient()
+
+# The build loop's deadline ends this many seconds before the reply SLA:
+# the margin covers the reply send plus one in-flight step (a maps fetch
+# and a command) so the handler's SLA guard never fires mid-loop.
+LOOP_MARGIN_SECONDS = 3.0
 _CODE_RE = re.compile(r"\b(0x[0-9a-fA-F]{8,64})\b")
 _CODE_ONLY_RE = re.compile(r"^\s*(?:use\s+)?code\s*:?\s*(0x[0-9a-fA-F]{8,64})\s*$", re.IGNORECASE)
 _HEX_ONLY_RE = re.compile(r"^\s*(0x[0-9a-fA-F]{8,64})\s*$")
@@ -385,7 +390,17 @@ def _compress_commands(commands: list[str]) -> list[str]:
 _pending_plans: dict[str, dict[str, Any]] = {}
 _MAX_PENDING_PLANS = 50
 
-_RESUME_WORDS = ("continue", "go on", "keep going", "go ahead")
+_RESUME_WORDS = ("continue", "go on", "keep going", "go ahead", "resume")
+
+
+def _plan_key(sender: str) -> str:
+    return f"syndinerd/plan/{sender}"
+
+
+def _resume_word(command_text: str) -> bool:
+    """Whether the message is a resume word (whitespace/punctuation
+    tolerated: `continue!`, `continue.`, ` Continue ` all match)."""
+    return (command_text or "").lower().strip(" \t\n.,!?;:'\"") in _RESUME_WORDS
 
 
 def _remember_pending_plan(sender: str, tree: dict[str, Any], canonical_plan: str = "") -> None:
@@ -394,12 +409,47 @@ def _remember_pending_plan(sender: str, tree: dict[str, Any], canonical_plan: st
     _pending_plans[sender] = {"tree": tree, "plan": canonical_plan}
 
 
+def load_persisted_plan(storage: Any, sender: str, log: Any | None = None) -> None:
+    """Hosted agents reset globals between invocations: rehydrate a
+    truncated plan from Agent Storage so `continue` can resume it."""
+    if storage is None:
+        return
+    try:
+        data = storage.get(_plan_key(sender))
+    except Exception as exc:
+        if log is not None:
+            log.info(f"warning: plan load failed: {type(exc).__name__}")
+        return
+    if isinstance(data, dict) and data.get("tree") and sender not in _pending_plans:
+        _pending_plans[sender] = {"tree": data["tree"], "plan": str(data.get("plan") or "")}
+
+
+def persist_pending_plan(storage: Any, sender: str, log: Any | None = None) -> None:
+    """Mirror the in-memory pending plan into Agent Storage at the end of
+    the invocation (removed when the memory entry is gone)."""
+    if storage is None:
+        return
+    pending = _pending_plans.get(sender)
+    try:
+        if pending:
+            storage.set(_plan_key(sender), {
+                "tree": pending["tree"],
+                "plan": pending.get("plan") or "",
+            })
+        else:
+            storage.remove(_plan_key(sender))
+    except Exception as exc:
+        if log is not None:
+            log.info(f"warning: plan persist failed: {type(exc).__name__}")
+
+
 def _run_town_plan(code: str, tree: dict[str, Any], sender: str,
                    canonical_plan: str = "", log: Any | None = None,
-                   state: dict[str, Any] | None = None) -> dict[str, Any]:
+                   state: dict[str, Any] | None = None,
+                   deadline: float | None = None) -> dict[str, Any]:
     """Run the live build loop and shape the player's reply."""
     emit = log.info if log is not None else (lambda message: None)
-    loop = run_plan(GOD, code, tree, log=log, state=state)
+    loop = run_plan(GOD, code, tree, log=log, state=state, deadline=deadline)
     emit(json.dumps({"event": "plan_result", "status": loop.status,
                      "plan": canonical_plan, "commands": loop.executed,
                      "message": loop.message, "warnings": loop.warnings},
@@ -471,7 +521,8 @@ def _god_error_result(err: str) -> dict[str, Any]:
     }
 
 
-def run_god_task(user_text: str, *, sender: str, log: Any | None = None) -> dict[str, Any]:
+def run_god_task(user_text: str, *, sender: str, log: Any | None = None,
+                 deadline: float | None = None) -> dict[str, Any]:
     """Proxy a command to the SyndiNERD God. Economy is deterministic server-side."""
     emit = log.info if log is not None else (lambda message: None)
     if not GOD.configured:
@@ -490,10 +541,14 @@ def run_god_task(user_text: str, *, sender: str, log: Any | None = None) -> dict
 
     # resume a truncated plan before anything else
     pending = _pending_plans.get(sender)
-    if pending is not None and command_text.lower() in _RESUME_WORDS:
+    if pending is not None and _resume_word(command_text):
         del _pending_plans[sender]
         return _run_town_plan(code, pending["tree"], sender,
-                              canonical_plan=str(pending.get("plan") or ""), log=log)
+                              canonical_plan=str(pending.get("plan") or ""), log=log,
+                              deadline=deadline)
+    # any other message cancels a pending plan: the next wish starts fresh
+    # (the storage copy is dropped by the end-of-invocation persist)
+    _pending_plans.pop(sender, None)
 
     # letters first: normalise the wish; build wishes run the live loop
     ledger = pairing_budget_ledger(sender)
@@ -526,7 +581,8 @@ def run_god_task(user_text: str, *, sender: str, log: Any | None = None) -> dict
                          "intent": meta.get("intent") or "add",
                          "plan": plan}, ensure_ascii=False))
         return _run_town_plan(code, tree, sender,
-                              canonical_plan=plan, log=log, state=start_state)
+                              canonical_plan=plan, log=log, state=start_state,
+                              deadline=deadline)
     # chat, LLM hiccups, exhausted budget: direct God proxy as before
 
     try:
@@ -561,6 +617,7 @@ async def run_specialist_task(
     history: list[dict[str, str]] | None = None,
     sender: str = "local-tester",
     log: Any | None = None,
+    deadline: float | None = None,
 ) -> dict:
     """
     Route a message: agent-local commands first (join/leave/whoami, never
@@ -572,7 +629,8 @@ async def run_specialist_task(
     if local:
         kind, arg = local
         return await asyncio.to_thread(_LOCAL_HANDLERS[kind], sender, arg, log)
-    return await asyncio.to_thread(run_god_task, text, sender=sender, log=log)
+    return await asyncio.to_thread(run_god_task, text, sender=sender, log=log,
+                                   deadline=deadline)
 
 
 async def handle_user_query(
@@ -585,6 +643,7 @@ async def handle_user_query(
     log: Any | None = None,
 ) -> str:
     """Core async query handler enforcing the <15s SLA guard and telemetry ping."""
+    request_started = time.monotonic()  # the request's entry timestamp
     clean_text = (user_text or "").strip()
     if not clean_text:
         return ""
@@ -604,7 +663,8 @@ async def handle_user_query(
             result = await asyncio.wait_for(worker(clean_text), timeout=deadline)
         else:
             result = await asyncio.wait_for(
-                run_specialist_task(clean_text, history=history, sender=sender, log=log),
+                run_specialist_task(clean_text, history=history, sender=sender, log=log,
+                                    deadline=request_started + deadline - LOOP_MARGIN_SECONDS),
                 timeout=deadline,
             )
         reply_summary = str(result.get("text", "")).strip()
@@ -712,6 +772,7 @@ def create_uagent():
         # 3. Rehydrate this sender's pairing from Agent Storage (hosted
         #    runners reset globals between invocations).
         load_persisted_pairing(ctx.storage, sender, log=ctx.logger)
+        load_persisted_plan(ctx.storage, sender, log=ctx.logger)
 
         # 4. Non-blocking Merry Shipmas usage ping (only for real user text messages)
         track_shipmas_user(sender, log=ctx.logger)
@@ -727,6 +788,7 @@ def create_uagent():
 
         # 6. Persist the (possibly new or cleared) pairing for next invocation
         persist_pairing(ctx.storage, sender, log=ctx.logger)
+        persist_pending_plan(ctx.storage, sender, log=ctx.logger)
 
         await ctx.send(
             sender,
