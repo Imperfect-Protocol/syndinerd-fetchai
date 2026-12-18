@@ -18,11 +18,12 @@ yields different build sequences.
 
 import json
 import re
+import time
 import urllib.error
 import urllib.request
 from typing import Any
 
-from llm_client import _float_env, resolve_llm_config
+from llm_client import _float_env, resolve_llm_config, telemetry_from_response
 from simulator import COMMAND_LABELS
 
 KINDS = (
@@ -37,6 +38,15 @@ KINDS = (
     "farm",
     "factory",
     "shopping_mall",
+    "dentist",
+    "hospital",
+    "fire_services",
+    "police",
+    "park",
+    "cinema",
+    "stadium",
+    "tourist_ship",
+    "car_mechanic",
 )
 
 _COMBINATOR_NODES = {"then": "seq", "and": "par", "or": "alt"}
@@ -59,6 +69,9 @@ parentheses group and override):
           | "unknown" QUOTED_TEXT
   KIND   := town_hall | house | dock | fishboat | market | church | yard | car_park
           | farm | factory | shopping_mall
+          | dentist | hospital | fire_services | police
+          | park | cinema | stadium
+          | tourist_ship | car_mechanic
 
 Reading example: "build a house and then dock and also market or maybe 3
 boats" -> ((build_house then build_dock) and (build_market or (build_fishboat times 3)))
@@ -107,7 +120,11 @@ Extraction rules:
 5. KIND is closed. Synonyms (examples only): homes -> house, market place
    -> market, fishing boats -> fishboat, harbour -> dock, chapel -> church,
    grain farm -> farm, plant/works -> factory, mall/shopping centre ->
-   shopping_mall.
+   shopping_mall, dental -> dentist, clinic -> hospital, fire station/fire
+   brigade -> fire_services, police station -> police, movie theatre/movie
+   theater -> cinema, arena -> stadium, tourist ship/small tourist
+   ship/pleasure boat -> tourist_ship, car mechanic/garage/mechanic ->
+   car_mechanic.
 6. Placement areas ("5 at the lake") are NOT part of this format; extract
    counts only.
 7. Do not invent buildings, counts or timing that the player did not state.
@@ -372,7 +389,8 @@ def validate_plan_tree(tree: dict[str, Any]) -> dict[str, Any]:
     return tree
 
 
-def _llm_text_call(user_text: str, *, timeout_seconds: float, repair_error: str | None = None) -> str:
+def _llm_text_call(user_text: str, *, timeout_seconds: float,
+                   repair_error: str | None = None) -> tuple[str, int, dict[str, Any]]:
     cfg = resolve_llm_config()
     if not cfg["api_key"] or not cfg["model_id"]:
         raise RuntimeError("llm_not_configured")
@@ -400,9 +418,10 @@ def _llm_text_call(user_text: str, *, timeout_seconds: float, repair_error: str 
         },
         method="POST",
     )
+    api_started = time.perf_counter()
     try:
         with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+            raw = resp.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         body_text = ""
         try:
@@ -410,12 +429,16 @@ def _llm_text_call(user_text: str, *, timeout_seconds: float, repair_error: str 
         except Exception:
             pass
         raise RuntimeError(f"http_{exc.code}: {body_text[:200]}") from exc
+    # latency around the actual API call only (not queue/parse overhead)
+    latency_ms = max(1, int((time.perf_counter() - api_started) * 1000))
+    data = json.loads(raw)
     choices = data.get("choices") or []
     content = ""
     if choices:
         content = ((choices[0].get("message") or {}).get("content") or "").strip()
     usage = data.get("usage") or {}
-    return content, int(usage.get("total_tokens") or 0)
+    telemetry = telemetry_from_response(data, cfg["model_id"], latency_ms)
+    return content, int(usage.get("total_tokens") or 0), telemetry
 
 
 def _strip_fences(text: str) -> str:
@@ -464,7 +487,8 @@ def normalise_letter(user_text: str, *, timeout_seconds: float | None = None,
             repair_error = None if attempt == 0 else last_error
             if log is not None:
                 log.debug(f"Town normalise LLM prompt (attempt {attempt + 1}): user={raw}")
-            content, used_tokens = _llm_text_call(raw, timeout_seconds=timeout, repair_error=repair_error)
+            content, used_tokens, telemetry = _llm_text_call(
+                raw, timeout_seconds=timeout, repair_error=repair_error)
             if log is not None:
                 log.debug(f"Town normalise LLM output (attempt {attempt + 1}): {content}")
             if token_budget is not None:
@@ -490,6 +514,7 @@ def normalise_letter(user_text: str, *, timeout_seconds: float | None = None,
                 "plan": expr_to_string(tree),
                 "tree": tree,
                 "meta": {"raw_length": len(raw), "intent": intent},
+                "telemetry": telemetry,
             }
         except Exception as exc:
             last_error = f"{type(exc).__name__}: {exc}"

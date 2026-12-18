@@ -64,6 +64,20 @@ Responsibilities:
 - **Shipmas telemetry** — anonymous, hashed user pings to the Merry Shipmas
   ingest endpoint (`X-MS-Ingest-Key`), on real messages only.
 
+Local commands (handled inside the agent, never proxied to the God or LLM):
+
+- `self check` — liveness/health probe that stays entirely inside the agent
+  (no God, no LLM, no network, no telemetry): confirms the agent is alive and
+  reports time, uptime, whether the God/LLM are configured, pairing status and
+  pending-plan status. Works before pairing and even when unconfigured.
+- `self check nebius` — plain self check plus a live Nebius probe: asks the
+  LLM to say hello; times out after 15s and reports **service unavailable**.
+- `self check app` — plain self check plus a GET ping to the app's agent door
+  (`SYNDINERD_AGENT_URL/agent/identity`, using the paired code when present);
+  times out after 15s and reports **service unavailable**.
+- `join 0x…` — bind a town code; `whoami` — show the bound town (abbreviated
+  code only); `leave` — unbind.
+
 ## Try it
 
 1. Chat with the agent on **https://asi1.ai** (search for its handle) or via the

@@ -8,6 +8,7 @@ Auth is sent via header and never logged.
 
 import json
 import os
+import time
 import urllib.error
 import urllib.request
 from typing import Any
@@ -78,3 +79,23 @@ class GodClient:
 
     def maps(self, code: str) -> dict[str, Any]:
         return self._get(f"/agent/maps?code={code}")
+
+    def ping(self, code: str | None = None, timeout: float = 15.0) -> dict[str, Any]:
+        """Lightweight GET against the app's agent door (self check app).
+        Any HTTP answer below 500 counts as reachable; timeouts and
+        connection errors return ok=False. Never raises."""
+        started = time.perf_counter()
+        path = "/agent/identity" + (f"?code={code}" if code else "")
+        req = urllib.request.Request(f"{self.base}{path}", headers=self._headers(), method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                status = int(getattr(resp, "status", 200) or 200)
+                return {"ok": status < 500, "status": status,
+                        "latency_ms": max(1, int((time.perf_counter() - started) * 1000))}
+        except urllib.error.HTTPError as exc:
+            return {"ok": exc.code < 500, "status": exc.code,
+                    "latency_ms": max(1, int((time.perf_counter() - started) * 1000))}
+        except Exception as exc:
+            return {"ok": False, "status": None,
+                    "latency_ms": max(1, int((time.perf_counter() - started) * 1000)),
+                    "error": f"{type(exc).__name__}: {exc}"}

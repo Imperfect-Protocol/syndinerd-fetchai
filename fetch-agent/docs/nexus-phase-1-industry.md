@@ -5,12 +5,15 @@
 
 ## Status
 
-**Pre-staged against the phase spec (2026-12-18, user-directed).** The
-Syndinerd App session has not landed P1-APP-2 / R0-2 / R1 yet (no
-`buildings/` scaffold, no phase-1 kinds in `god.ts`). The agent mirrors
-below follow the phase spec exactly and must be **re-diffed/verified
-against the app source once it lands** (ASSETS values, synonyms,
-footprints, placement rules).
+**Done — re-diffed against the app source (2026-12-18).** The Syndinerd
+App session landed P1-APP-1/2/3 + R0/R1 (`app/src/buildings/{farm,factory,
+shopping-mall}.ts` + `registry.ts`, `lib/economy/ledger.ts`,
+`placement/spot-finder.ts`, `people.ts`; see the app's WORK.md and
+`docs/nexus-phase-1-industry.md`). The agent mirrors below were pre-staged
+against the phase spec and then verified line-by-line against that source;
+one gap found and fixed in the re-diff: the app's `peoplePer` caps
+(`blockedReason`), now mirrored in `simulator.py` (`people_per`) and
+enforced in `planner.py`/`simulator.py` (see "Re-diff results").
 
 ## P1-AGENT-1 — LLM vocabulary + synonyms
 
@@ -65,6 +68,10 @@ START for non-residential kinds):
   - `build farm`: requires `town_hall`, staff 4
   - `build factory`: requires `farm` (started), staff 10
   - `build shopping mall`: requires `town_hall`, staff 16
+- Capacity caps: the app's `peoplePer` rule (1 + floor(max(0,
+  population - staff) / peoplePer)) is enforced in `_edge_satisfied` for
+  every capped kind (dock/yard/car_park 12, market 30, church 36, farm
+  24, factory 20, mall 48).
 - Mall SALES additionally need a road-connected factory (god.ts); this is
   a placement/economy rule, not a build edge, so it is documented in a
   comment beside `RULES_GRAPH` and approximated in the simulator.
@@ -107,16 +114,48 @@ START for non-residential kinds):
 - Also restored `HEAT_WIDTH` to the specified 4.0 (the committed ReLU
   change had 6.0, reddening `test_placement`).
 
-## Re-diff checklist when the app lands
+## Re-diff results (against app source, 2026-12-18)
 
-1. `ASSETS` rows in app `god.ts` / `buildings/{farm,factory,shopping-mall}.ts`
-   match the table above (cost/upkeep/buildDays/requires/people/peoplePer).
-2. App `ALIASES` / registry synonyms include the same phrases as the
-   agent prompt guidance.
-3. App templates footprints match `FOOTPRINTS` (9×9, 5×5, 7×3).
-4. App placement rules for farm (dry, flat/grass preference) and
-   factory/mall (land + road frontage) match `validate`/`candidates`.
-5. App ledger numbers (grain 20/farm, conversion 20/factory, mall 60 @ 6cr,
-   goods demand = population) match `simulator.py` constants and
-   `estimated_net_income`.
-6. Re-run all suites + rebuild `dist/`.
+1. **ASSETS rows** — app `buildings/{farm,factory,shopping-mall}.ts` specs
+   match the table above exactly: farm (1800/6d/4 upkeep/4 people/24
+   peoplePer/grain 20), factory (2500/8d/8/10/20/converts 20),
+   shopping_mall (3000/10d/10/16/48/sells 60); existing kinds unchanged.
+   **Fixed in re-diff:** `people_per` added to `simulator.py` ASSETS for
+   all capped kinds (dock/yard/car_park 12, market 30, church 36, farm 24,
+   factory 20, mall 48) and enforced in `planner.py::_edge_satisfied`
+   (`1 + floor(max(0, population - staff) / people_per)`, matching the
+   app's `blockedReason`) and `simulator.py::can_build` (using housed
+   population from complete hall/houses).
+2. **Synonyms** — app aliases: farm `grain farm`/`farm`, factory
+   `factory`/`plant`, shopping_mall `shopping mall`/`mall`. Agent prompt
+   guidance covers these and adds `works`/`shopping centre` as user
+   phrasing; the LLM emits canonical `build_<kind>` tokens, so the app
+   accepts every agent command (`build farm`, `build factory`, `build
+   shopping mall`).
+3. **Footprints** — app templates 9×9 / 5×5 / 7×3 match `FOOTPRINTS`
+   (odd rot swaps axes).
+4. **Placement rules** — app `SpotValidator` generic land checks (dry,
+   unoccupied, off plaza/road/water, front plaza) match `validate`;
+   farm/factory/mall have no extra kind `validate` hooks. App
+   `SpotFinder` farm preference (anchor grass bonus + flat tile-height
+   spread penalty) is mirrored as preference in `candidates()`
+   (fewest non-grass footprint tiles → smallest vertex-height spread via
+   `_height_spread` → road proximity). Factory/mall use standard land +
+   road-proximity scoring. The live loop picks via the ReLU maps pipeline
+   (`HeatPicker`), unchanged.
+5. **Ledger** — app `ledger.ts`: `GOODS_PRICE = 6`, grain = farms × 20,
+   grainUsed = min(grain, factories × 20) = goodsProduced, goodsDemand =
+   floor(population / 1), goodsCapacity = suppliedMalls × 60, goodsSold =
+   min(demand, capacity, produced), unsold/surplus rot. `simulator.py`
+   constants and `estimated_net_income` match. App `mallSupply()` gives
+   each mall its own complete factory; the simulator's "complete factory
+   required" approximation produces the same `goodsSold` (goods per
+   factory 20 < mall capacity 60, so the one-factory-per-mall cap never
+   binds before production does).
+6. **Agent contract** — `/agent/maps` + `/agent/state` shapes unchanged
+   (`indexmap` still 0=empty, 1+=building id; new kinds appear via
+   `buildingsById`/labels automatically).
+
+**Verification (re-diff):** py_compile all modules; normalise 34 OK,
+simulator 22 OK, planner 14 OK, placement 46 OK, town_loop 24 OK, smoke
+16 OK, maptopng OK; `dist/` rebuilt.

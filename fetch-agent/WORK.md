@@ -478,7 +478,7 @@ rebuilt.
 
 - **Who:** Fetch Agent session
 - **Started:** 2026-12-18
-- **Status:** Done (pre-staged against the phase spec; app source not yet landed — re-diff pending)
+- **Status:** Done (pre-staged 2026-12-18, then re-diffed/verified against the landed app source 2026-12-18)
 - **Details:** `/Users/sadhbh/.opencode/plan/SYNDINERD_MASTER.md` §Phase 1 + `/Users/sadhbh/.opencode/plan/NEXUS_BUILDATHLON_PHASES.md`
 
 The Syndinerd App session has not started P1-APP-2 / R0-2 / R1 yet (no
@@ -519,6 +519,188 @@ must be re-diffed/verified once the app source lands.
     green (placement 46, normalise 34, simulator/planner/town_loop/smoke/
     maptopng OK); py_compile clean; dist rebuilt.
   - Details + re-diff checklist: [docs/nexus-phase-1-industry.md](docs/nexus-phase-1-industry.md).
-  - Pending: re-diff/verify against app P1-APP-2 + R0-2/R1 when the
-    Syndinerd App session lands them.
+  - **Re-diff (2026-12-18, app source landed: `buildings/{farm,factory,
+    shopping-mall}.ts`, `ledger.ts`, `placement/spot-finder.ts`,
+    `people.ts`):** ASSETS values, synonyms, footprints, placement rules,
+    ledger numbers and the `/agent*` contract all verified against the app
+    source (details in docs/nexus-phase-1-industry.md "Re-diff results").
+    One gap found and fixed: the app's `peoplePer` caps (`blockedReason`)
+    were not mirrored — added `people_per` to simulator ASSETS for all
+    capped kinds (dock/yard/car_park 12, market 30, church 36, farm 24,
+    factory 20, mall 48), enforced the `1 + floor(max(0, population -
+    staff) / people_per)` cap in planner `_edge_satisfied` and simulator
+    `can_build` (housed population from complete hall/houses), with tests
+    (simulator 22, planner 14). All suites green; dist rebuilt.
 
+## nexus-phase-2-services
+
+- **Who:** Fetch Agent session
+- **Started:** 2026-12-18
+- **Status:** Done
+- **Completed:** 2026-12-18
+- **Details:** [docs/nexus-phase-2-services.md](docs/nexus-phase-2-services.md)
+
+P2-APP-2 + R2 landed (app WORK.md Done); mirrored and verified against the
+app source:
+- **P2-AGENT-1** — `normalise.py` KINDS += `dentist, hospital,
+  fire_services, police`; prompt KIND line + synonyms (dental -> dentist,
+  clinic -> hospital, fire station/fire brigade -> fire_services, police
+  station -> police); tests (normalise 37).
+- **P2-AGENT-2** — `simulator.py`: ASSETS rows for the four services
+  (cost/upkeep/buildDays/requires/people/people_per/welfare), labels,
+  PRIORITY; welfare rule mirrored (`welfare()` complete-only,
+  `capacity_multiplier = min(2, 1 + welfare/20)`, `housed_population =
+  floor(base provides × multiplier)`), `estimated_net_income` demand and
+  the `people_per` cap use the welfare-scaled population. `planner.py`:
+  RULES_GRAPH edges derive from ASSETS (staff-gated civic builds), and
+  `_read_state` mirrors the welfare-scaled population (staff gating and
+  people_per caps react to real welfare). `placement.py`: FOOTPRINTS +=
+  dentist (2,2), hospital (7,3), fire_services (4,2), police (2,2); generic
+  land + road frontage rules. Tests: simulator 27, planner 17, placement 49;
+  all suites green (normalise 37, town_loop 24, smoke 28), dist rebuilt.
+
+## agent-self-check
+
+- **Who:** Fetch Agent session
+- **Started:** 2026-12-18
+- **Status:** Done
+- **Completed:** 2026-12-18
+
+Added the local `self check` command (also `self-check` / `self_check` / with
+`@handle` prefix) so a deployed agent's liveness can be verified directly.
+Handled by `match_local_command` -> `_run_self_check` BEFORE any God/LLM
+routing; it makes no God call, no LLM call, no Agent Storage call and skips
+the Merry Shipmas telemetry ping (both in `handle_user_query` and the hosted
+`on_chat_message` path) — it never leaves the agent. The reply says "Agent is
+alive and kicking — self check passed" and reports time, uptime (since module
+load), god configured/not, llm configured(model)/not, pairing (town/day/
+abbreviated code or not paired), pending plan yes/no; status `ok` so the
+structured reply is titled SyndiNERD Agent. Works unpaired and unconfigured.
+Tests: 4 new smoke tests (local/no-God/no-identity/no-telemetry even with
+track_usage=True, LLM configured reported without calling it, prefix/variant
+matching, pairing reported without echoing the full code); smoke 20 OK.
+README updated; dist rebuilt (`agent.py` shipped).
+
+Follow-up (2026-12-18, user-directed): `self check` gained two service probes:
+- `self check nebius` — plain self check + asks Nebius to say hello
+  (`complete_sync("Say hello in one short sentence.", timeout_seconds=15)`);
+  reports `nebius: ok — replied "…" (model, N ms)`, `not configured`, or
+  `service unavailable`.
+- `self check app` — plain self check + GET ping to the app's agent door
+  (`GodClient.ping`: GET `SYNDINERD_AGENT_URL/agent/identity`, with the paired
+  code when present; any HTTP answer <500 counts as reachable); reports
+  `app: ok — HTTP <status> in N ms`, `not configured`, or `service
+  unavailable`.
+- Both probes have a hard 15s wall-clock timeout (`SELF_CHECK_TIMEOUT_SECONDS`,
+  enforced via a daemon thread so a hung socket cannot block) and respond
+  "**service unavailable** — timed out after 15s" with status
+  `service_unavailable`; the handler's outer SLA guard is extended for these
+  two commands so its 15s timeout returns the structured reply instead of the
+  generic SLA fallback. Unknown targets return a local usage message. Still no
+  telemetry ping; `self check app` contacts only the app, `self check nebius`
+  only the LLM.
+- Tests: 8 new smoke tests (15s constant, unknown target, nebius hello ok /
+  not configured / timeout, app GET ok / timeout / unreachable); smoke 28 OK.
+  README + dist updated.
+
+## nexus-phase-3-leisure
+
+- **Who:** Fetch Agent session
+- **Started:** 2026-12-18
+- **Status:** Done
+- **Completed:** 2026-12-18
+- **Details:** [docs/nexus-phase-3-leisure.md](docs/nexus-phase-3-leisure.md)
+
+P3-APP-1..3 + R3 landed (app WORK.md Done); mirrored and verified against
+the app source:
+- **P3-AGENT-1** — `normalise.py` KINDS += `park, cinema, stadium`; prompt
+  KIND line + synonyms (movie theatre/movie theater -> cinema, arena ->
+  stadium); tests (normalise 40).
+- **P3-AGENT-2** — `simulator.py`: ASSETS rows for park (300/2d/1 upkeep/
+  people 0/peoplePer 24/welfare 1), cinema (900/4d/4/5/20/leisure 3,
+  cap 30), stadium (5000/14d/12/12/60/leisure 1), labels, PRIORITY;
+  leisure income mirrored in `estimated_net_income` (units = pop//4,
+  cinema capped at 30 units, stadium uncapped; uses welfare-scaled housed
+  population); park welfare flows through the welfare population rule.
+  `planner.py`: RULES_GRAPH edges derive from ASSETS (park staff 0, cinema
+  5, stadium 12; requires town_hall; peoplePer caps enforced), park welfare
+  scales population in `_read_state`. `placement.py`: FOOTPRINTS += park
+  (3,3), cinema (3,2), stadium (7,7); generic land + road frontage. Tests:
+  simulator 31, planner 21, placement 52; all suites green (normalise 40,
+  town_loop 24, smoke 28), dist rebuilt.
+
+## nexus-phase-4-waterfront
+
+- **Who:** Fetch Agent session
+- **Started:** 2026-12-18
+- **Status:** Done
+- **Completed:** 2026-12-18
+- **Details:** [docs/nexus-phase-4-waterfront.md](docs/nexus-phase-4-waterfront.md)
+
+P4-APP-1..3 + R4 landed (app WORK.md Done); mirrored and verified against
+the app source:
+- **P4-AGENT-1** — `normalise.py` KINDS += `tourist_ship, car_mechanic`;
+  prompt KIND line + synonyms (tourist ship/small tourist ship/pleasure
+  boat -> tourist_ship; car mechanic/garage/mechanic -> car_mechanic);
+  tests (normalise 43).
+- **P4-AGENT-2** — `simulator.py`: ASSETS rows for tourist_ship (1800/4d/6
+  upkeep/requires dock/people 2/tourism 20) and car_mechanic (700/3d/3/
+  requires car_park/people 2/peoplePer 12/repairs 15), labels, PRIORITY;
+  tourism revenue (20/day per complete ship) + mechanic revenue (15/day
+  per complete mechanic while a complete car park stands) in
+  `estimated_net_income`; tourist-ship berth cap 2 per dock independent of
+  fishboats' 4 in `can_build`/`can_ever_build`. `planner.py`: RULES_GRAPH
+  edges (tourist ship: dock + staff 2 + max 2 per dock; car mechanic:
+  car_park + staff 2 + peoplePer 12). `placement.py`: FOOTPRINTS +=
+  tourist_ship (1,2) + car_mechanic (2,2); ON_WATER includes tourist_ship
+  (water footprint, dock-served, cheap boat pick path); `_serving_dock`
+  counts berths per kind (4 fishboats / 2 tourist ships per dock,
+  independent); car_mechanic generic land + road frontage. Tests:
+  simulator 35, planner 24, placement 57; all suites green (normalise 43,
+  town_loop 24, smoke 28), dist rebuilt. Note: app R4 error envelope
+  `{ok:false, error, message}` keeps the same `error` strings — god_client
+  unaffected.
+
+## nebius-telemetry-badge
+
+- **Who:** Fetch Agent session
+- **Started:** 2026-12-18
+- **Status:** Done
+- **Completed:** 2026-12-18
+- **Details:** [docs/nebius-telemetry-badge.md](docs/nebius-telemetry-badge.md)
+
+Surface REAL Nebius runtime telemetry (live model id, latency, tokens/s)
+as one badge line in LLM-backed replies only (`Nebius Token Factory |
+<model id> | <latency> ms | <tokens> tok/s`); never hardcoded/estimated;
+silence when telemetry missing; direct God-proxy replies get no badge.
+Bookkeeping (this chapter + docs/nebius-telemetry-badge.md) written before
+code per spec.
+
+- **NT-1** — `llm_client.py`: `telemetry_from_response(data, model_fallback,
+  latency_ms)` builds `{model, latency_ms, prompt_tokens, completion_tokens,
+  tokens_per_sec?}` from the live response only (`model` falls back to the
+  configured id; `tokens_per_sec` only when completion tokens > 0);
+  `complete_sync` measures latency around the HTTP call only and returns
+  `telemetry` (stub path has no telemetry).
+- **NT-2** — `normalise.py`: `_llm_text_call` measures latency around the
+  HTTP call and returns `(content, used_tokens, telemetry)`;
+  `normalise_letter()` adds `result["telemetry"]` on plan_town results
+  (chat/error unchanged); token-budget deduction semantics untouched.
+- **NT-3** — `agent.py`: `_telemetry_badge()` formats the one badge line
+  (omits tok/s when absent; empty when telemetry missing);
+  `run_god_task` appends it to plan_town replies (done/budget/stalled/
+  error). Direct God-proxy replies and `continue` resumes (no LLM call)
+  get no badge.
+- **NT-4** — hosting-compat sweep: no shipped runtime module has
+  `from __future__ import annotations` (verified grep + dist); all
+  `ctx.logger` calls single-string; no `.env` changes.
+- **NT-5** — tests: new `test_llm_client.py` (5: telemetry from live
+  response, config model fallback, tps omission, complete_sync telemetry,
+  stub no telemetry); `test_normalise.py` (+3: telemetry threaded,
+  repair-retry keeps successful call's telemetry, chat has no telemetry);
+  `test_smoke.py` (+4: badge line with mocked telemetry, differing mocked
+  telemetry → differing badge, tps omitted/no-telemetry silence, direct
+  God proxy no badge). Suites: normalise 46, llm_client 5, simulator 35,
+  planner 24, placement 57, town_loop 24, smoke 32 — all OK; dist rebuilt.
+- **NT-7** — app console surfacing skipped (not trivial, no new UI per
+  spec).

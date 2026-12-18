@@ -52,6 +52,15 @@ _HANDLE_PREFIX_RE = re.compile(r"^\s*@[a-z0-9_.-]+\s+", re.IGNORECASE)
 _JOIN_RE = re.compile(r"^\s*(?:join|pair)\s+(0x[0-9a-fA-F]{8,64})\s*$", re.IGNORECASE)
 _LEAVE_RE = re.compile(r"^\s*leave\s*$", re.IGNORECASE)
 _WHOAMI_RE = re.compile(r"^\s*whoami\s*$", re.IGNORECASE)
+_SELF_CHECK_RE = re.compile(
+    r"^\s*self[\s_-]*check(?:\s+([A-Za-z][A-Za-z0-9_-]*))?\s*$", re.IGNORECASE)
+
+# Process/module start time for the local self-check uptime (monotonic).
+_AGENT_STARTED_MONOTONIC = time.monotonic()
+
+# Hard wall-clock timeout for the `self check nebius` / `self check app`
+# service probes (the outer SLA guard is extended to let the probe finish).
+SELF_CHECK_TIMEOUT_SECONDS = 15.0
 
 _PLACEHOLDER_SEEDS = {
     "",
@@ -181,6 +190,10 @@ def abbreviate_code(code: str) -> str:
 
 def match_local_command(text: str) -> tuple[str, str | None] | None:
     """Agent-local commands, handled before God routing and never proxied."""
+    self_match = _SELF_CHECK_RE.match(text)
+    if self_match:
+        service = self_match.group(1)
+        return ("self_check", service.lower() if service else None)
     join_match = _JOIN_RE.match(text) or _CODE_ONLY_RE.match(text) or _HEX_ONLY_RE.match(text)
     if join_match:
         return ("join", join_match.group(1))
@@ -277,10 +290,149 @@ def _run_whoami(sender: str, _code: str | None = None, log: Any | None = None) -
     }
 
 
+def _probe_with_timeout(probe: Callable[[], Any], timeout: float) -> tuple[Any, float, str | None]:
+    """Run `probe` in a daemon thread and wait at most `timeout` seconds.
+    Returns (value, elapsed_seconds, error) — error is "timeout" or the
+    exception text; the daemon thread never blocks the agent."""
+    box: dict[str, Any] = {}
+
+    def runner() -> None:
+        try:
+            box["value"] = probe()
+        except Exception as exc:
+            box["error"] = f"{type(exc).__name__}: {exc}"
+
+    worker = threading.Thread(target=runner, daemon=True)
+    started = time.monotonic()
+    worker.start()
+    worker.join(timeout)
+    elapsed = time.monotonic() - started
+    if worker.is_alive():
+        return None, elapsed, "timeout"
+    if "error" in box:
+        return None, elapsed, box["error"]
+    return box.get("value"), elapsed, None
+
+
+def _unavailable_detail(error: str | None) -> str:
+    text = (error or "").lower()
+    if error == "timeout" or "timed out" in text or "timeout" in text:
+        return f"**service unavailable** — timed out after {SELF_CHECK_TIMEOUT_SECONDS:g}s"
+    return f"**service unavailable** — {(error or 'unreachable')[:160]}"
+
+
+def _probe_nebius() -> tuple[bool | None, str]:
+    """Ask Nebius to say hello. Returns (ok, detail); ok=None = not configured."""
+    cfg = resolve_llm_config()
+    if not (cfg.get("api_key") and cfg.get("model_id")):
+        return None, "not configured"
+    value, elapsed, error = _probe_with_timeout(
+        lambda: complete_sync("Say hello in one short sentence.",
+                              timeout_seconds=SELF_CHECK_TIMEOUT_SECONDS),
+        SELF_CHECK_TIMEOUT_SECONDS,
+    )
+    if error:
+        return False, _unavailable_detail(error)
+    result = value or {}
+    reply = " ".join(str(result.get("text") or "").split())[:120]
+    model = str(result.get("model") or cfg.get("model_id") or "")
+    ms = max(1, int(elapsed * 1000))
+    return True, f'ok — replied "{reply}" ({model}, {ms} ms)'
+
+
+def _probe_app(sender: str) -> tuple[bool | None, str]:
+    """GET the app's agent door. Returns (ok, detail); ok=None = not configured."""
+    if not GOD.configured:
+        return None, "not configured"
+    binding = PAIRINGS.get(sender)
+    code = binding.code if binding else None
+    value, elapsed, error = _probe_with_timeout(
+        lambda: GOD.ping(code, timeout=SELF_CHECK_TIMEOUT_SECONDS),
+        SELF_CHECK_TIMEOUT_SECONDS,
+    )
+    if error:
+        return False, _unavailable_detail(error)
+    result = value or {}
+    if result.get("ok"):
+        ms = int(result.get("latency_ms") or max(1, int(elapsed * 1000)))
+        return True, f"ok — HTTP {result.get('status')} in {ms} ms"
+    status = result.get("status")
+    if status is not None:
+        return False, f"**service unavailable** — HTTP {status}"
+    return False, _unavailable_detail(str(result.get("error") or "unreachable"))
+
+
+def _run_self_check(sender: str, service: str | None = None, log: Any | None = None) -> dict[str, Any]:
+    """Health probe. Plain `self check` stays entirely inside the agent (no
+    God, no LLM, no network). `self check nebius` also asks Nebius to say
+    hello; `self check app` also GETs the app's agent door; both probes have
+    a hard 15s timeout and report service unavailable on failure."""
+    target = (service or "").strip().lower() or None
+    if target is not None and target not in ("nebius", "app"):
+        return {
+            "text": (f"Unknown self check target `{target}`. "
+                     "Use `self check`, `self check nebius` or `self check app`."),
+            "actions": ["`self check` for the local-only health probe."],
+            "model": "syndinerd-agent",
+            "status": "ok",
+        }
+    uptime = max(0, int(time.monotonic() - _AGENT_STARTED_MONOTONIC))
+    llm_cfg = resolve_llm_config()
+    llm_ok = bool(llm_cfg.get("api_key") and llm_cfg.get("model_id"))
+    llm_detail = f"configured ({llm_cfg.get('model_id')})" if llm_ok else "not configured"
+    god_detail = "configured" if GOD.configured else "not configured"
+    binding = PAIRINGS.get(sender)
+    if binding:
+        pairing_detail = (f"paired with {binding.town_name} (day {binding.day}, "
+                          f"code {abbreviate_code(binding.code)})")
+    else:
+        pairing_detail = "not paired"
+    pending_detail = "yes" if sender in _pending_plans else "no"
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if target is None:
+        headline = ("**Agent is alive and kicking** — self check passed "
+                    "(answered locally, no God or LLM call).")
+    else:
+        headline = f"**Agent is alive and kicking** — self check passed; probing {target}."
+    lines = [
+        headline,
+        "",
+        f"- time: {stamp}",
+        f"- uptime: {uptime}s",
+        f"- god: {god_detail}",
+        f"- llm: {llm_detail}",
+        f"- pairing: {pairing_detail}",
+        f"- pending plan: {pending_detail}",
+    ]
+    status = "ok"
+    if target == "nebius":
+        ok, detail = _probe_nebius()
+        lines.append(f"- nebius: {detail}")
+        if ok is None:
+            status = "not_configured"
+        elif not ok:
+            status = "service_unavailable"
+    elif target == "app":
+        ok, detail = _probe_app(sender)
+        lines.append(f"- app: {detail}")
+        if ok is None:
+            status = "not_configured"
+        elif not ok:
+            status = "service_unavailable"
+    return {
+        "text": "\n".join(lines),
+        "actions": (["`self check` for the local-only health probe."] if target
+                    else ["`whoami` to see your pairing.", "`status` to ask the God for the ledger."]),
+        "model": "syndinerd-agent",
+        "status": status,
+    }
+
+
 _LOCAL_HANDLERS = {
     "join": _run_join,
     "leave": _run_leave,
     "whoami": _run_whoami,
+    "self_check": _run_self_check,
 }
 
 
@@ -491,6 +643,22 @@ def _run_town_plan(code: str, tree: dict[str, Any], sender: str,
     return {"text": text, "actions": actions, "model": "syndinerd-god", "status": status}
 
 
+def _telemetry_badge(telemetry: Any) -> str:
+    """One-line real runtime telemetry badge for LLM-backed replies;
+    empty string when telemetry is missing (never fabricated)."""
+    if not isinstance(telemetry, dict):
+        return ""
+    model = str(telemetry.get("model") or "").strip()
+    latency = telemetry.get("latency_ms")
+    if not model or not isinstance(latency, (int, float)) or latency <= 0:
+        return ""
+    parts = ["Nebius Token Factory", model, f"{int(latency)} ms"]
+    tps = telemetry.get("tokens_per_sec")
+    if isinstance(tps, (int, float)) and tps > 0:
+        parts.append(f"{float(tps):.1f} tok/s")
+    return " | ".join(parts)
+
+
 def _god_error_result(err: str) -> dict[str, Any]:
     if err == "unauthorized":
         return {
@@ -580,9 +748,13 @@ def run_god_task(user_text: str, *, sender: str, log: Any | None = None,
         emit(json.dumps({"event": "normalised", "wish": command_text,
                          "intent": meta.get("intent") or "add",
                          "plan": plan}, ensure_ascii=False))
-        return _run_town_plan(code, tree, sender,
-                              canonical_plan=plan, log=log, state=start_state,
-                              deadline=deadline)
+        result = _run_town_plan(code, tree, sender,
+                                canonical_plan=plan, log=log, state=start_state,
+                                deadline=deadline)
+        badge = _telemetry_badge(normalised.get("telemetry"))
+        if badge:
+            result["text"] = str(result.get("text") or "").rstrip() + "\n\n" + badge
+        return result
     # chat, LLM hiccups, exhausted budget: direct God proxy as before
 
     try:
@@ -620,9 +792,9 @@ async def run_specialist_task(
     deadline: float | None = None,
 ) -> dict:
     """
-    Route a message: agent-local commands first (join/leave/whoami, never
-    proxied), then the God proxy. `@handle` prefixes are stripped either way.
-    `log` is an optional hosted ctx.logger (single-string .info only).
+    Route a message: agent-local commands first (join/leave/whoami/self check,
+    never proxied), then the God proxy. `@handle` prefixes are stripped either
+    way. `log` is an optional hosted ctx.logger (single-string .info only).
     """
     text = strip_handle_prefix((user_text or "").strip())
     local = match_local_command(text)
@@ -650,22 +822,30 @@ async def handle_user_query(
 
     emit = log.info if log is not None else (lambda message: None)
 
-    if track_usage:
+    # `self check` must not leave the agent: skip the usage ping too.
+    local = match_local_command(strip_handle_prefix(clean_text))
+    if track_usage and not (local and local[0] == "self_check"):
         track_shipmas_user(sender, log=log)
 
     deadline = _float_env("AGENT_SLA_SECONDS", 15.0) if sla_seconds is None else sla_seconds
+    # A service self check has its own hard 15s probe timeout; let it finish
+    # and return the structured "service unavailable" instead of the generic
+    # SLA fallback racing it.
+    probe_target = bool(local and local[0] == "self_check"
+                        and local[1] in ("nebius", "app"))
+    wait_seconds = deadline + (SELF_CHECK_TIMEOUT_SECONDS + 1.0 if probe_target else 0.0)
     started = time.perf_counter()
     cfg = resolve_llm_config()
     history = _get_history(sender)
 
     try:
         if worker is not None:
-            result = await asyncio.wait_for(worker(clean_text), timeout=deadline)
+            result = await asyncio.wait_for(worker(clean_text), timeout=wait_seconds)
         else:
             result = await asyncio.wait_for(
                 run_specialist_task(clean_text, history=history, sender=sender, log=log,
                                     deadline=request_started + deadline - LOOP_MARGIN_SECONDS),
-                timeout=deadline,
+                timeout=wait_seconds,
             )
         reply_summary = str(result.get("text", "")).strip()
         status = str(result.get("status", "completed"))
@@ -774,8 +954,11 @@ def create_uagent():
         load_persisted_pairing(ctx.storage, sender, log=ctx.logger)
         load_persisted_plan(ctx.storage, sender, log=ctx.logger)
 
-        # 4. Non-blocking Merry Shipmas usage ping (only for real user text messages)
-        track_shipmas_user(sender, log=ctx.logger)
+        # 4. Non-blocking Merry Shipmas usage ping (only for real user text
+        #    messages; `self check` stays strictly local — no external calls)
+        local = match_local_command(strip_handle_prefix(user_text.strip()))
+        if not (local and local[0] == "self_check"):
+            track_shipmas_user(sender, log=ctx.logger)
         ctx.logger.info(f"Handling inbound text ({len(user_text)} chars)")
 
         # 5. Run specialist workflow under the hard <15s SLA guard

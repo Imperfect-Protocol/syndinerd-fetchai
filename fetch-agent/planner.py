@@ -33,10 +33,11 @@ Per-instance memory (lost on resume, harmless: state carries progress):
 """
 
 import hashlib
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
-from simulator import ASSETS, BOATS_PER_DOCK, COMMAND_LABELS
+from simulator import ASSETS, BOATS_PER_DOCK, COMMAND_LABELS, TOURIST_SHIPS_PER_DOCK
 
 # Residential buildings PROVIDE people (when complete); every other building
 # NEEDS its people count as free settlers before its constraints are
@@ -55,13 +56,19 @@ RESIDENTIAL = ("town_hall", "house")
 # pattern and written on the edge as extra conditions:
 #   staff    : free settlers the command needs (residential edges: 0)
 #   max_per  : capacity rules (e.g. at most 4 boats per dock)
+#   people_per (from ASSETS): the town may hold 1 + floor(max(0,
+#     population - staff) / people_per) of the kind — the God's
+#     blockedReason cap (farm 24, factory 20, mall 48; dock/yard/car_park
+#     12, market 30, church 36).
 # Deliberately ABSENT: ["town hall"] -> "build dock" (the dock edge also
 # demands staff) and [] -> anything-but-town-hall (the founding edge).
 RULES_GRAPH: dict[str, dict[str, Any]] = {
     f"build {COMMAND_LABELS[kind]}": {
         "requires": list(asset["requires"]),
         "staff": 0 if kind in RESIDENTIAL else int(asset["people"]),
-        "max_per": {"dock": BOATS_PER_DOCK} if kind == "fishboat" else {},
+        "max_per": ({"dock": BOATS_PER_DOCK} if kind == "fishboat"
+                    else {"dock": TOURIST_SHIPS_PER_DOCK} if kind == "tourist_ship"
+                    else {}),
     }
     for kind, asset in ASSETS.items()
 }
@@ -72,6 +79,26 @@ RULES_GRAPH: dict[str, dict[str, Any]] = {
 # Mall SALES additionally need a road-connected factory (god.ts; the
 # simulator approximates that with a complete factory) — a placement rule,
 # not a build edge, so it is not in RULES_GRAPH.
+# nexus-phase-2-services edges (derived from ASSETS above):
+#   build dentist       requires town_hall (started), staff 2
+#   build hospital      requires town_hall (started), staff 8
+#   build fire services requires town_hall (started), staff 3
+#   build police        requires town_hall (started), staff 3
+# Completed services add welfare; population = floor(base provides ×
+# min(2, 1 + welfare / 20)) (see _read_state), so the planner reacts to
+# the real state's welfare-scaled population.
+# nexus-phase-3-leisure edges (derived from ASSETS above):
+#   build park    requires town_hall (started), staff 0, peoplePer 24, welfare 1
+#   build cinema  requires town_hall (started), staff 5, peoplePer 20
+#   build stadium requires town_hall (started), staff 12, peoplePer 60
+# Cinema/stadium leisure revenue is population-scaled (ledger, not a build
+# edge); the park's welfare flows through the same population rule above.
+# nexus-phase-4-waterfront edges (derived from ASSETS above):
+#   build tourist ship  requires dock (started), staff 2, max 2 per dock
+#   build car mechanic  requires car_park (started), staff 2, peoplePer 12
+# Tourism revenue (20/day per complete ship) and repairs (15/day per
+# complete mechanic while a complete car park stands) are ledger rules,
+# not build edges.
 
 
 @dataclass(frozen=True)
@@ -149,6 +176,7 @@ class Planner:
         self.placed: dict[str, int] = {}
         self.start_days: dict[str, int] = {}
         self.buildings: list[dict[str, Any]] = []
+        self.welfare = 0
         self.population = 0
         self.employed = 0
         self.free_people = 0
@@ -208,9 +236,12 @@ class Planner:
             current = self.start_days.get(kind)
             if current is None or started < current:
                 self.start_days[kind] = started
-        # people: residential PROVIDE population when complete; every other
-        # placed building occupies its staff (working or reserved)
-        self.population = 0
+        # people: residential PROVIDE base capacity when complete; completed
+        # services add welfare and scale every home's capacity
+        # (min(2, 1 + welfare/20)); every other placed building occupies its
+        # staff (working or reserved)
+        base_population = 0
+        self.welfare = 0
         self.employed = 0
         for building in self.buildings:
             kind = str(building.get("kind") or "")
@@ -218,9 +249,13 @@ class Planner:
                 continue
             if kind in RESIDENTIAL:
                 if building.get("complete"):
-                    self.population += ASSETS[kind]["people"]
+                    base_population += ASSETS[kind]["people"]
             else:
+                if building.get("complete"):
+                    self.welfare += int(ASSETS[kind].get("welfare") or 0)
                 self.employed += ASSETS[kind]["people"]
+        multiplier = min(2.0, 1.0 + self.welfare / 20.0)
+        self.population = math.floor(base_population * multiplier)
         self.free_people = self.population - self.employed
 
     def _under_construction(self) -> bool:
@@ -299,6 +334,15 @@ class Planner:
         if entry["staff"] > self.free_people:
             return False, (f"needs {entry['staff']} free settlers, town has {self.free_people} free "
                            f"({self.population} housed, {self.employed} working or reserved)")
+        people_per = int(ASSETS[kind].get("people_per") or 0)
+        if people_per > 0:
+            need = int(ASSETS[kind]["people"])
+            allowed = 1 + max(0, self.population - need) // people_per
+            if self.placed.get(kind, 0) >= allowed:
+                return False, (f"the town of {self.population} can support {allowed} "
+                               f"{COMMAND_LABELS[kind]} (the next one at "
+                               f"{need + allowed * people_per} people; it already holds "
+                               f"{self.placed.get(kind, 0)})")
         for cap_kind, cap in entry["max_per"].items():
             if self.placed.get(kind, 0) >= cap * max(1, self.placed.get(cap_kind, 0)):
                 return False, (f"at most {cap} {COMMAND_LABELS[kind]} per "

@@ -88,6 +88,27 @@ def _is_reasoning_model(model_id: str) -> bool:
     return lower.startswith(("o1", "o3", "o4", "gpt-5"))
 
 
+def telemetry_from_response(data: dict[str, Any], model_fallback: str, latency_ms: int) -> dict[str, Any]:
+    """Real runtime telemetry from a live completion response only — never
+    estimated or fabricated. `tokens_per_sec` is present only when the
+    response reported completion tokens."""
+    usage = data.get("usage") if isinstance(data, dict) else None
+    usage = usage if isinstance(usage, dict) else {}
+    model = str((data.get("model") if isinstance(data, dict) else "") or model_fallback or "").strip()
+    prompt_tokens = usage.get("prompt_tokens")
+    completion_tokens = usage.get("completion_tokens")
+    telemetry: dict[str, Any] = {
+        "model": model,
+        "latency_ms": max(1, int(latency_ms)),
+        "prompt_tokens": int(prompt_tokens) if isinstance(prompt_tokens, (int, float)) else 0,
+        "completion_tokens": int(completion_tokens) if isinstance(completion_tokens, (int, float)) else 0,
+    }
+    if telemetry["completion_tokens"] > 0:
+        telemetry["tokens_per_sec"] = round(
+            telemetry["completion_tokens"] / (telemetry["latency_ms"] / 1000.0), 1)
+    return telemetry
+
+
 def complete_sync(
     user_text: str,
     *,
@@ -139,9 +160,10 @@ def complete_sync(
         method="POST",
     )
 
+    api_started = time.perf_counter()
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+            raw = resp.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         err_body = ""
         try:
@@ -149,16 +171,19 @@ def complete_sync(
         except Exception:
             pass
         raise RuntimeError(f"LLM HTTP {exc.code} ({cfg['provider']}): {err_body}") from exc
-
-    latency_ms = max(1, int((time.perf_counter() - started) * 1000))
+    # latency around the actual API call only (not queue/parse overhead)
+    latency_ms = max(1, int((time.perf_counter() - api_started) * 1000))
+    data = json.loads(raw)
     choices = data.get("choices") or []
     content = ""
     if choices:
         content = ((choices[0].get("message") or {}).get("content") or "").strip()
+    telemetry = telemetry_from_response(data, cfg["model_id"], latency_ms)
 
     return {
         "text": content or "Done. Reply with a follow-up task if you need another step.",
-        "model": data.get("model") or cfg["model_id"],
+        "model": telemetry["model"],
         "provider": cfg["provider"],
         "latency_ms": latency_ms,
+        "telemetry": telemetry,
     }

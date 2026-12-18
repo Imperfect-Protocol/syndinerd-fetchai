@@ -23,6 +23,7 @@ by POST /agent at execution time.
 """
 
 import hashlib
+import math
 from typing import Any
 
 # Rules graph — MIRROR of god.ts ASSETS (verify when god.ts changes).
@@ -37,16 +38,28 @@ from typing import Any
 ASSETS: dict[str, dict[str, Any]] = {
     "town_hall": {"cost": 1_000, "build_days": 7, "upkeep": 5, "requires": [], "people": 4, "enables_after": 0},
     "house": {"cost": 500, "build_days": 2, "upkeep": 2, "requires": ["town_hall"], "people": 8, "enables_after": 0},
-    "dock": {"cost": 800, "build_days": 1, "upkeep": 4, "requires": ["town_hall"], "people": 2, "enables_after": 0},
+    "dock": {"cost": 800, "build_days": 1, "upkeep": 4, "requires": ["town_hall"], "people": 2, "people_per": 12, "enables_after": 0},
     "fishboat": {"cost": 1_200, "build_days": 3, "upkeep": 5, "requires": ["dock"], "people": 4, "enables_after": 0},
-    "yard": {"cost": 600, "build_days": 5, "upkeep": 3, "requires": ["town_hall"], "people": 2, "enables_after": 0},
-    "market": {"cost": 1_500, "build_days": 5, "upkeep": 5, "requires": ["town_hall"], "people": 12, "enables_after": 0},
-    "church": {"cost": 1_000, "build_days": 12, "upkeep": 3, "requires": ["town_hall"], "people": 8, "enables_after": 0},
-    "car_park": {"cost": 300, "build_days": 2, "upkeep": 1, "requires": ["town_hall"], "people": 1, "enables_after": 0},
+    "yard": {"cost": 600, "build_days": 5, "upkeep": 3, "requires": ["town_hall"], "people": 2, "people_per": 12, "enables_after": 0},
+    "market": {"cost": 1_500, "build_days": 5, "upkeep": 5, "requires": ["town_hall"], "people": 12, "people_per": 30, "enables_after": 0},
+    "church": {"cost": 1_000, "build_days": 12, "upkeep": 3, "requires": ["town_hall"], "people": 8, "people_per": 36, "enables_after": 0},
+    "car_park": {"cost": 300, "build_days": 2, "upkeep": 1, "requires": ["town_hall"], "people": 1, "people_per": 12, "enables_after": 0},
     # nexus-phase-1-industry: the grain -> goods -> shopping mall chain
-    "farm": {"cost": 1_800, "build_days": 6, "upkeep": 4, "requires": ["town_hall"], "people": 4, "enables_after": 0},
-    "factory": {"cost": 2_500, "build_days": 8, "upkeep": 8, "requires": ["farm"], "people": 10, "enables_after": 0},
-    "shopping_mall": {"cost": 3_000, "build_days": 10, "upkeep": 10, "requires": ["town_hall"], "people": 16, "enables_after": 0},
+    "farm": {"cost": 1_800, "build_days": 6, "upkeep": 4, "requires": ["town_hall"], "people": 4, "people_per": 24, "enables_after": 0},
+    "factory": {"cost": 2_500, "build_days": 8, "upkeep": 8, "requires": ["farm"], "people": 10, "people_per": 20, "enables_after": 0},
+    "shopping_mall": {"cost": 3_000, "build_days": 10, "upkeep": 10, "requires": ["town_hall"], "people": 16, "people_per": 48, "enables_after": 0},
+    # nexus-phase-2-services: civic services — welfare grows the population cap
+    "dentist": {"cost": 400, "build_days": 2, "upkeep": 2, "requires": ["town_hall"], "people": 2, "people_per": 12, "welfare": 1, "enables_after": 0},
+    "hospital": {"cost": 2_000, "build_days": 8, "upkeep": 8, "requires": ["town_hall"], "people": 8, "people_per": 20, "welfare": 2, "enables_after": 0},
+    "fire_services": {"cost": 600, "build_days": 3, "upkeep": 3, "requires": ["town_hall"], "people": 3, "people_per": 15, "welfare": 1, "enables_after": 0},
+    "police": {"cost": 500, "build_days": 3, "upkeep": 3, "requires": ["town_hall"], "people": 3, "people_per": 15, "welfare": 1, "enables_after": 0},
+    # nexus-phase-3-leisure: park (welfare), cinema/stadium (leisure revenue)
+    "park": {"cost": 300, "build_days": 2, "upkeep": 1, "requires": ["town_hall"], "people": 0, "people_per": 24, "welfare": 1, "enables_after": 0},
+    "cinema": {"cost": 900, "build_days": 4, "upkeep": 4, "requires": ["town_hall"], "people": 5, "people_per": 20, "leisure": 3, "leisure_cap": 30, "enables_after": 0},
+    "stadium": {"cost": 5_000, "build_days": 14, "upkeep": 12, "requires": ["town_hall"], "people": 12, "people_per": 60, "leisure": 1, "enables_after": 0},
+    # nexus-phase-4-waterfront: tourist ship (tourism) and car mechanic (repairs)
+    "tourist_ship": {"cost": 1_800, "build_days": 4, "upkeep": 6, "requires": ["dock"], "people": 2, "tourism": 20, "enables_after": 0},
+    "car_mechanic": {"cost": 700, "build_days": 3, "upkeep": 3, "requires": ["car_park"], "people": 2, "people_per": 12, "repairs": 15, "enables_after": 0},
 }
 
 CATCH_PER_BOAT = 24
@@ -54,6 +67,7 @@ MARKET_SELLS = 40
 MARKET_REVENUE_PER_FISH = 4
 YARD_REVENUE_BONUS = 0.10
 BOATS_PER_DOCK = 4
+TOURIST_SHIPS_PER_DOCK = 2
 # nexus-phase-1-industry: farm produces grain, factory converts it to
 # goods, mall sells goods at 6 credits (up to 60/day).
 GRAIN_PER_FARM = 20
@@ -63,8 +77,9 @@ GOODS_PRICE = 6
 MAX_PLAN_DAYS = 400
 
 # Rules-graph priority: income-unlocking first, pure appeal last.
-PRIORITY = ["dock", "yard", "fishboat", "market", "farm", "factory", "shopping_mall",
-            "house", "car_park", "church", "town_hall"]
+PRIORITY = ["dock", "yard", "fishboat", "tourist_ship", "market", "farm", "factory",
+            "shopping_mall", "house", "dentist", "hospital", "fire_services", "police",
+            "park", "cinema", "stadium", "car_park", "car_mechanic", "church", "town_hall"]
 
 COMMAND_LABELS = {
     "town_hall": "town hall",
@@ -78,6 +93,15 @@ COMMAND_LABELS = {
     "farm": "farm",
     "factory": "factory",
     "shopping_mall": "shopping mall",
+    "dentist": "dentist",
+    "hospital": "hospital",
+    "fire_services": "fire services",
+    "police": "police",
+    "park": "park",
+    "cinema": "cinema",
+    "stadium": "stadium",
+    "tourist_ship": "tourist ship",
+    "car_mechanic": "car mechanic",
 }
 
 
@@ -132,6 +156,22 @@ class Simulation:
         """Completed (existing complete + planned completed)."""
         return self.existing_complete.get(kind, 0) + self.new_complete.get(kind, 0)
 
+    def welfare(self) -> int:
+        """Welfare points from COMPLETED services (the God's welfare())."""
+        return sum(int(ASSETS[kind].get("welfare") or 0) * self.complete(kind)
+                   for kind in ASSETS)
+
+    def capacity_multiplier(self) -> float:
+        """Housing capacity multiplier: +5% per welfare point, capped 2×."""
+        return min(2.0, 1.0 + self.welfare() / 20.0)
+
+    def housed_population(self) -> int:
+        """Settlers the completed homes house (the God's population():
+        floor(base provides × the welfare multiplier))."""
+        base = sum(ASSETS[kind]["people"] * self.complete(kind)
+                   for kind in ("town_hall", "house"))
+        return math.floor(base * self.capacity_multiplier())
+
     def can_build(self, kind: str) -> tuple[bool, str]:
         asset = ASSETS[kind]
         for requirement in asset["requires"]:
@@ -139,8 +179,17 @@ class Simulation:
                 enables = int(ASSETS[requirement].get("enables_after") or 0)
                 detail = "" if enables <= 0 else f" (unlocks {enables} day(s) after it starts)"
                 return False, f"requires a started {requirement.replace('_', ' ')}{detail}"
+        people_per = int(asset.get("people_per") or 0)
+        if people_per > 0:
+            need = int(asset["people"])
+            allowed = 1 + max(0, self.housed_population() - need) // people_per
+            if self.total(kind) >= allowed:
+                return False, (f"the town can support {allowed} {COMMAND_LABELS[kind]} "
+                               f"(next one at {need + allowed * people_per} people)")
         if kind == "fishboat" and self.total("fishboat") >= BOATS_PER_DOCK * max(1, self.total("dock")):
             return False, f"at most {BOATS_PER_DOCK} boats per dock"
+        if kind == "tourist_ship" and self.total("tourist_ship") >= TOURIST_SHIPS_PER_DOCK * max(1, self.total("dock")):
+            return False, f"at most {TOURIST_SHIPS_PER_DOCK} tourist ships per dock"
         return True, ""
 
     def _requirement_satisfied(self, requirement: str) -> bool:
@@ -170,6 +219,12 @@ class Simulation:
             and self.new_placed["dock"] == 0
         ):
             return False
+        if (
+            kind == "tourist_ship"
+            and self.total("tourist_ship") >= TOURIST_SHIPS_PER_DOCK * max(1, self.total("dock"))
+            and self.new_placed["dock"] == 0
+        ):
+            return False
         return True
 
     def place(self, kind: str) -> None:
@@ -191,7 +246,7 @@ class Simulation:
     def estimated_net_income(self) -> int:
         """Daily net for the WHOLE town (existing + newly completed), so the
         credit ledger tracks real credits across "next day" steps."""
-        population = sum(ASSETS[kind]["people"] * self.complete(kind) for kind in ASSETS)
+        population = self.housed_population()
         demand_fish = population
         yards = self.complete("yard")
         markets = self.complete("market")
@@ -212,7 +267,26 @@ class Simulation:
         if malls >= 1 and factories >= 1:
             goods_sold = min(population, malls * MALL_SELLS, goods)
         goods_revenue = goods_sold * GOODS_PRICE
-        revenue = fish_revenue + goods_revenue
+        # nexus-phase-3-leisure: one leisure unit per 4 settlers; a cinema
+        # earns its rate per unit up to its cap, a stadium its rate uncapped
+        # (credits only, no new resource).
+        leisure_units = population // 4
+        cinemas = self.complete("cinema")
+        cinema_rate = int(ASSETS["cinema"].get("leisure") or 0)
+        cinema_cap = ASSETS["cinema"].get("leisure_cap")
+        cinema_units = leisure_units if cinema_cap is None else min(leisure_units, int(cinema_cap))
+        stadiums = self.complete("stadium")
+        stadium_rate = int(ASSETS["stadium"].get("leisure") or 0)
+        leisure_revenue = (cinemas * cinema_rate * cinema_units
+                           + stadiums * stadium_rate * leisure_units)
+        # nexus-phase-4-waterfront: each complete tourist ship earns its
+        # tourism rate; each complete car mechanic earns repairs while a
+        # complete car park stands.
+        tourism_revenue = self.complete("tourist_ship") * int(ASSETS["tourist_ship"].get("tourism") or 0)
+        car_mechanics = self.complete("car_mechanic")
+        mechanic_revenue = (car_mechanics * int(ASSETS["car_mechanic"].get("repairs") or 0)
+                            if self.complete("car_park") >= 1 else 0)
+        revenue = fish_revenue + goods_revenue + leisure_revenue + tourism_revenue + mechanic_revenue
         upkeep = sum(ASSETS[kind]["upkeep"] * self.complete(kind) for kind in ASSETS)
         return revenue - upkeep
 
