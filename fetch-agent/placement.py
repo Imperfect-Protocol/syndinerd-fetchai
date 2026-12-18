@@ -54,6 +54,10 @@ FOOTPRINTS: dict[str, tuple[int, int]] = {
     "car_park": (2, 2),
     "dock": (1, 1),
     "fishboat": (1, 1),
+    # nexus-phase-1-industry
+    "farm": (9, 9),
+    "factory": (5, 5),
+    "shopping_mall": (7, 3),
 }
 
 # Assets that demand water within reach (ASSETS[kind].needsWater).
@@ -327,9 +331,10 @@ def candidates(kind: str, maps: dict[str, Any], state: dict[str, Any]) -> list[d
 
     Deterministic: same maps + state -> same order. Scoring mirrors the
     God's spirit: docks prefer the shore then road proximity; land
-    buildings prefer road proximity; founding prefers the shore; boats
-    prefer the nearest serving dock. Enumeration order (row-major, rot
-    0..3) breaks ties.
+    buildings prefer road proximity; farm prefers grass then flat ground
+    then road proximity; founding prefers the shore; boats prefer the
+    nearest serving dock. Enumeration order (row-major, rot 0..3) breaks
+    ties.
     """
     fit = scan_tiles(kind, maps, state)
     tiles = _values(maps.get("roadsmap"))
@@ -339,7 +344,7 @@ def candidates(kind: str, maps: dict[str, Any], state: dict[str, Any]) -> list[d
     roads_present = any(t == ROAD for t in tiles)
     road_dt = _chebyshev_dt(tiles) if roads_present else None
 
-    found: list[tuple[tuple[int, ...], dict[str, Any]]] = []
+    found: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     for j in range(SIZE):
         for i in range(SIZE):
             for rot in fit.get((i, j), ()):
@@ -360,11 +365,37 @@ def candidates(kind: str, maps: dict[str, Any], state: dict[str, Any]) -> list[d
                     if kind in NEEDS_WATER:
                         water_near = _water_near(i, j, kind, rot, tiles)
                         key = (0 if water_near else 1, prox)
+                    elif kind == "farm":
+                        # dry land, preferring grass (plains) then flat
+                        # ground (small height spread), then road frontage
+                        rw, rh = rotated_footprint(kind, rot)
+                        grass = sum(
+                            1 for yy in range(j, j + rh) for xx in range(i, i + rw)
+                            if tiles[yy * SIZE + xx] == GRASS
+                        )
+                        key = (rw * rh - grass,
+                               round(_height_spread(maps, i, j, rw, rh), 6),
+                               prox)
                     else:
                         key = (prox,)
                 found.append((key, {"i": i, "j": j, "rot": rot, "x": x, "y": y, "facing": FACING[rot % 4]}))
     found.sort(key=lambda pair: pair[0])
     return [cand for _key, cand in found]
+
+
+def _height_spread(maps: dict[str, Any], i: int, j: int, rw: int, rh: int) -> float:
+    """Max-min terrain height across a footprint's (rw+1)×(rh+1) vertices
+    (the 49×49 per-vertex serverheightmap). 0 when the map is absent."""
+    height = _values(maps.get("serverheightmap"))
+    span = SIZE + 1
+    if len(height) < span * span:
+        return 0.0
+    values = [
+        float(height[(j + dv) * span + (i + du)])
+        for dv in range(rh + 1) for du in range(rw + 1)
+        if 0 <= i + du < span and 0 <= j + dv < span
+    ]
+    return max(values) - min(values) if values else 0.0
 
 
 def _water_near(i: int, j: int, kind: str, rot: int, tiles: list[int]) -> bool:
@@ -436,7 +467,7 @@ MAX_RADIUS = 12
 NO_FEATURE_DISTANCE = 49
 
 HEAT_K = 6.0
-HEAT_WIDTH = 6.0
+HEAT_WIDTH = 4.0
 MERGE_SENSITIVITY = 8.0
 
 

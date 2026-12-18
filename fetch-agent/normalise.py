@@ -34,6 +34,9 @@ KINDS = (
     "church",
     "yard",
     "car_park",
+    "farm",
+    "factory",
+    "shopping_mall",
 )
 
 _COMBINATOR_NODES = {"then": "seq", "and": "par", "or": "alt"}
@@ -55,6 +58,7 @@ parentheses group and override):
           | "next_day" ["times" NUM]
           | "unknown" QUOTED_TEXT
   KIND   := town_hall | house | dock | fishboat | market | church | yard | car_park
+          | farm | factory | shopping_mall
 
 Reading example: "build a house and then dock and also market or maybe 3
 boats" -> ((build_house then build_dock) and (build_market or (build_fishboat times 3)))
@@ -101,7 +105,9 @@ Extraction rules:
 4. A wished non-building ("a dragon", "happiness") becomes
    (unknown "dragon") - never dropped silently.
 5. KIND is closed. Synonyms (examples only): homes -> house, market place
-   -> market, fishing boats -> fishboat, harbour -> dock, chapel -> church.
+   -> market, fishing boats -> fishboat, harbour -> dock, chapel -> church,
+   grain farm -> farm, plant/works -> factory, mall/shopping centre ->
+   shopping_mall.
 6. Placement areas ("5 at the lake") are NOT part of this format; extract
    counts only.
 7. Do not invent buildings, counts or timing that the player did not state.
@@ -116,6 +122,9 @@ add (((build_dock) then (build_market times 2)) then (build_boat times 2) and bu
 
 "3 houses, a market or a yard, whatever fits"
 add ((build_house times 3) and (build_market or (build_yard times 1)))
+
+"Please build a grain farm, a factory and a shopping mall."
+add ((build_farm and build_factory) and build_shopping_mall)
 """
 
 REPAIR_PROMPT = """Your previous output was not a valid plan expression.

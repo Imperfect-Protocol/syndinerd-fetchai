@@ -422,6 +422,71 @@ class DockBoatPickerTests(unittest.TestCase):
                                              tiles, bmap, True, buildings, {}))
 
 
+class Phase1PlacementTests(unittest.TestCase):
+    def test_phase1_footprints(self) -> None:
+        self.assertEqual(placement.FOOTPRINTS["farm"], (9, 9))
+        self.assertEqual(placement.FOOTPRINTS["factory"], (5, 5))
+        self.assertEqual(placement.FOOTPRINTS["shopping_mall"], (7, 3))
+        # odd rot swaps axes
+        self.assertEqual(placement.rotated_footprint("shopping_mall", 0), (7, 3))
+        self.assertEqual(placement.rotated_footprint("shopping_mall", 1), (3, 7))
+
+    def test_phase1_land_kinds_place_on_dry_ground(self) -> None:
+        maps = _maps(all_grass())
+        for kind in ("farm", "factory", "shopping_mall"):
+            spot = placement.find_spot(kind, maps, founded_state())
+            self.assertIsNotNone(spot, kind)
+            self.assertNotIn("reason", spot)
+            rw, rh = placement.rotated_footprint(kind, spot["rot"])
+            for y in range(spot["j"], spot["j"] + rh):
+                for x in range(spot["i"], spot["i"] + rw):
+                    self.assertNotEqual(
+                        maps["roadsmap"]["values"][y * placement.SIZE + x], placement.WATER)
+
+    def test_phase1_land_kinds_need_room(self) -> None:
+        # only one dry tile in the sea: none of the phase-1 footprints fit
+        maps = _maps(island_sea())
+        for kind in ("farm", "factory", "shopping_mall"):
+            spot = placement.find_spot(kind, maps, founded_state())
+            self.assertIn("reason", spot or {}, kind)
+
+    def test_farm_prefers_grass(self) -> None:
+        tiles = [placement.GRAVEL] * (placement.SIZE * placement.SIZE)
+        for j in range(10, 31):
+            for i in range(30, 48):
+                tiles[j * placement.SIZE + i] = placement.GRASS
+        spot = placement.find_spot("farm", _maps(tiles), founded_state())
+        self.assertIsNotNone(spot)
+        self.assertNotIn("reason", spot)
+        rw, rh = placement.rotated_footprint("farm", spot["rot"])
+        for y in range(spot["j"], spot["j"] + rh):
+            for x in range(spot["i"], spot["i"] + rw):
+                self.assertEqual(tiles[y * placement.SIZE + x], placement.GRASS)
+
+    def test_farm_prefers_flat_ground(self) -> None:
+        maps = _maps(all_grass())
+        span = placement.SIZE + 1
+        heights = [float(x + y) for y in range(span) for x in range(span)]
+        for y in range(20, 31):
+            for x in range(20, 31):
+                heights[y * span + x] = 0.0
+        maps["serverheightmap"]["values"] = heights
+        spot = placement.find_spot("farm", maps, founded_state())
+        self.assertIsNotNone(spot)
+        self.assertNotIn("reason", spot)
+        # anchor inside the flat 11x11 vertex window (footprint spans 10 vertices)
+        self.assertIn(spot["i"], (20, 21))
+        self.assertIn(spot["j"], (20, 21))
+
+    def test_farm_height_spread_helper(self) -> None:
+        maps = _maps(all_grass())
+        span = placement.SIZE + 1
+        maps["serverheightmap"]["values"] = [0.0] * (span * span)
+        self.assertEqual(placement._height_spread(maps, 0, 0, 9, 9), 0.0)
+        maps["serverheightmap"]["values"][0] = 2.5
+        self.assertEqual(placement._height_spread(maps, 0, 0, 9, 9), 2.5)
+
+
 class HeatPickerTests(unittest.TestCase):
     def _picker(self, tiles: list[int] | None = None, buildings: list[dict] | None = None,
                 founded: bool = True) -> placement.HeatPicker:

@@ -43,6 +43,10 @@ ASSETS: dict[str, dict[str, Any]] = {
     "market": {"cost": 1_500, "build_days": 5, "upkeep": 5, "requires": ["town_hall"], "people": 12, "enables_after": 0},
     "church": {"cost": 1_000, "build_days": 12, "upkeep": 3, "requires": ["town_hall"], "people": 8, "enables_after": 0},
     "car_park": {"cost": 300, "build_days": 2, "upkeep": 1, "requires": ["town_hall"], "people": 1, "enables_after": 0},
+    # nexus-phase-1-industry: the grain -> goods -> shopping mall chain
+    "farm": {"cost": 1_800, "build_days": 6, "upkeep": 4, "requires": ["town_hall"], "people": 4, "enables_after": 0},
+    "factory": {"cost": 2_500, "build_days": 8, "upkeep": 8, "requires": ["farm"], "people": 10, "enables_after": 0},
+    "shopping_mall": {"cost": 3_000, "build_days": 10, "upkeep": 10, "requires": ["town_hall"], "people": 16, "enables_after": 0},
 }
 
 CATCH_PER_BOAT = 24
@@ -50,10 +54,17 @@ MARKET_SELLS = 40
 MARKET_REVENUE_PER_FISH = 4
 YARD_REVENUE_BONUS = 0.10
 BOATS_PER_DOCK = 4
+# nexus-phase-1-industry: farm produces grain, factory converts it to
+# goods, mall sells goods at 6 credits (up to 60/day).
+GRAIN_PER_FARM = 20
+FACTORY_CONVERTS = 20
+MALL_SELLS = 60
+GOODS_PRICE = 6
 MAX_PLAN_DAYS = 400
 
 # Rules-graph priority: income-unlocking first, pure appeal last.
-PRIORITY = ["dock", "yard", "fishboat", "market", "house", "car_park", "church", "town_hall"]
+PRIORITY = ["dock", "yard", "fishboat", "market", "farm", "factory", "shopping_mall",
+            "house", "car_park", "church", "town_hall"]
 
 COMMAND_LABELS = {
     "town_hall": "town hall",
@@ -64,6 +75,9 @@ COMMAND_LABELS = {
     "church": "church",
     "yard": "yard",
     "car_park": "car park",
+    "farm": "farm",
+    "factory": "factory",
+    "shopping_mall": "shopping mall",
 }
 
 
@@ -185,7 +199,20 @@ class Simulation:
         supply_fish = min(self.complete("fishboat") * CATCH_PER_BOAT, capacity)
         if markets < 1 or self.complete("dock") < 1 or yards < 1:
             supply_fish = 0  # market sells nothing without dock + yard by road
-        revenue = min(demand_fish, supply_fish) * MARKET_REVENUE_PER_FISH
+        fish_revenue = min(demand_fish, supply_fish) * MARKET_REVENUE_PER_FISH
+        # nexus-phase-1-industry: farm grain -> factory goods -> mall sales.
+        # Grain surplus and unsold goods rot (no storage in v1). The mall's
+        # road-connected factory is approximated (like market's dock+yard)
+        # by requiring a complete factory.
+        grain = self.complete("farm") * GRAIN_PER_FARM
+        factories = self.complete("factory")
+        goods = min(grain, factories * FACTORY_CONVERTS)
+        malls = self.complete("shopping_mall")
+        goods_sold = 0
+        if malls >= 1 and factories >= 1:
+            goods_sold = min(population, malls * MALL_SELLS, goods)
+        goods_revenue = goods_sold * GOODS_PRICE
+        revenue = fish_revenue + goods_revenue
         upkeep = sum(ASSETS[kind]["upkeep"] * self.complete(kind) for kind in ASSETS)
         return revenue - upkeep
 

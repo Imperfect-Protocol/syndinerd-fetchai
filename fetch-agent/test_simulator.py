@@ -166,6 +166,67 @@ class SimulatorTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertTrue(any("dragon" in w for w in result["warnings"]))
 
+    def test_phase1_assets_mirror(self) -> None:
+        # nexus-phase-1-industry ASSETS mirror (re-diff against god.ts/buildings once the app lands)
+        expected = {
+            "farm": {"cost": 1_800, "build_days": 6, "upkeep": 4,
+                     "requires": ["town_hall"], "people": 4},
+            "factory": {"cost": 2_500, "build_days": 8, "upkeep": 8,
+                        "requires": ["farm"], "people": 10},
+            "shopping_mall": {"cost": 3_000, "build_days": 10, "upkeep": 10,
+                              "requires": ["town_hall"], "people": 16},
+        }
+        for kind, values in expected.items():
+            asset = simulator.ASSETS[kind]
+            for field, value in values.items():
+                self.assertEqual(asset[field], value, f"{kind}.{field}")
+        self.assertEqual(simulator.COMMAND_LABELS["farm"], "farm")
+        self.assertEqual(simulator.COMMAND_LABELS["factory"], "factory")
+        self.assertEqual(simulator.COMMAND_LABELS["shopping_mall"], "shopping mall")
+
+    def test_grain_goods_chain_income(self) -> None:
+        # hall + farm + factory + mall complete: grain 20 -> goods 20 ->
+        # sold min(population 34, mall 60, goods 20)=20 -> 120cr;
+        # upkeep 5+4+8+10=27 -> net 93
+        buildings = [hall(), {"kind": "farm", "complete": True},
+                     {"kind": "factory", "complete": True},
+                     {"kind": "shopping_mall", "complete": True}]
+        sim = simulator.Simulation(state(credits=100, buildings=buildings), "0xtest", [])
+        sim.advance_day()
+        self.assertEqual(sim.credits, 100 + 93)
+
+    def test_mall_sells_nothing_without_factory(self) -> None:
+        # farm + mall but no factory: grain rots, no goods -> no sales;
+        # upkeep 5+4+10=19
+        buildings = [hall(), {"kind": "farm", "complete": True},
+                     {"kind": "shopping_mall", "complete": True}]
+        sim = simulator.Simulation(state(credits=100, buildings=buildings), "0xtest", [])
+        sim.advance_day()
+        self.assertEqual(sim.credits, 100 - 19)
+
+    def test_factory_conversion_caps_at_20_per_factory(self) -> None:
+        # 2 farms (40 grain) but 1 factory converts only 20 -> 20 goods
+        # sold (population 38, mall 60) -> 120cr; upkeep 5+8+8+10=31
+        buildings = [hall(), {"kind": "farm", "complete": True},
+                     {"kind": "farm", "complete": True},
+                     {"kind": "factory", "complete": True},
+                     {"kind": "shopping_mall", "complete": True}]
+        sim = simulator.Simulation(state(credits=100, buildings=buildings), "0xtest", [])
+        sim.advance_day()
+        self.assertEqual(sim.credits, 100 + 120 - 31)
+
+    def test_mall_plan_builds_farm_then_factory_then_mall(self) -> None:
+        # priority orders the chain farm -> factory -> shopping mall
+        tree = {"t": "par", "kids": [
+            {"t": "build", "kind": "shopping_mall", "count": 1},
+            {"t": "build", "kind": "factory", "count": 1},
+            {"t": "build", "kind": "farm", "count": 1},
+        ]}
+        result = make_plan(tree, state(credits=20_000), "0xtest")
+        self.assertTrue(result["ok"], result)
+        commands = [c["command"] for c in result["commands"]]
+        self.assertEqual(commands[:3], ["build farm", "build factory", "build shopping mall"])
+
     def test_stall_reported_when_income_cannot_fund(self) -> None:
         # church costs 1000, town has 0 credits, no income sources -> stall
         result = make_plan(

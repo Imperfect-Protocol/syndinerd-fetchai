@@ -473,3 +473,52 @@ generated); boat picks a random valid water point. Other kinds keep the
 full weightmap (roll + weighted draw). Tests updated to the ReLU shapes
 and +3 dock/boat picker tests; placement 40 OK, all suites green, dist
 rebuilt.
+
+## nexus-phase-1-industry
+
+- **Who:** Fetch Agent session
+- **Started:** 2026-12-18
+- **Status:** Done (pre-staged against the phase spec; app source not yet landed — re-diff pending)
+- **Details:** `/Users/sadhbh/.opencode/plan/SYNDINERD_MASTER.md` §Phase 1 + `/Users/sadhbh/.opencode/plan/NEXUS_BUILDATHLON_PHASES.md`
+
+The Syndinerd App session has not started P1-APP-2 / R0-2 / R1 yet (no
+`buildings/` scaffold, no phase-1 kinds in `god.ts`). Per the user's call
+(2026-12-18) the agent mirrors are PRE-STAGED against the phase spec and
+must be re-diffed/verified once the app source lands.
+
+- **P1-AGENT-1 — LLM vocabulary + synonyms — Done (pre-staged, 2026-12-18):**
+  `normalise.py` KINDS += `farm, factory, shopping_mall`; SYSTEM_PROMPT
+  KIND line lists them, synonym guidance adds grain farm -> farm,
+  plant/works -> factory, mall/shopping centre -> shopping_mall, plus a
+  phase-1 example. Tests: `test_phase1_kinds_accepted`,
+  `test_system_prompt_lists_phase1_kinds_and_synonyms`,
+  `test_phase1_plan_becomes_plan_town`; normalise 34 OK. (Also fixed the
+  committed ReLU constant red: `HEAT_WIDTH` was 6.0, restored to the
+  specified 4.0; placement 40 OK.)
+- **P1-AGENT-2 — Mirrors (simulator ASSETS + grain/goods income; planner
+  edges; placement footprints/rules) — Done (pre-staged, 2026-12-18):**
+  - `simulator.py`: ASSETS += farm (1800/6d/4 upkeep/4 staff, requires
+    town_hall), factory (2500/8d/8/10, requires farm), shopping_mall
+    (3000/10d/10/16, requires town_hall); labels (farm, factory, shopping
+    mall); PRIORITY chain order; `estimated_net_income` adds grain
+    (20/farm) -> goods (min(grain, 20/factory)) -> mall sales (min(pop,
+    60/mall, goods) × 6cr, requires a complete factory; surplus grain and
+    unsold goods rot).
+  - `planner.py`: RULES_GRAPH edges derive from ASSETS — farm (town_hall,
+    staff 4), factory (farm started, staff 10), shopping_mall (town_hall,
+    staff 16); mall road-connected-factory sales note beside the graph.
+  - `placement.py`: FOOTPRINTS += farm (9,9), factory (5,5),
+    shopping_mall (7,3); standard land validation; farm prefers grass then
+    flat terrain (`_height_spread` over the 49×49 serverheightmap) then
+    road proximity; factory/mall road proximity as other land kinds. The
+    task's old "heat factors" clause is superseded by the current ReLU
+    spatial-map pipeline (no per-kind factors).
+  - Tests: simulator ASSETS mirror + income chain + conversion cap +
+    ordering; planner phase-1 edges + staff/started-farm gating; placement
+    footprints + land/no-room + farm grass/flat preference. All suites
+    green (placement 46, normalise 34, simulator/planner/town_loop/smoke/
+    maptopng OK); py_compile clean; dist rebuilt.
+  - Details + re-diff checklist: [docs/nexus-phase-1-industry.md](docs/nexus-phase-1-industry.md).
+  - Pending: re-diff/verify against app P1-APP-2 + R0-2/R1 when the
+    Syndinerd App session lands them.
+

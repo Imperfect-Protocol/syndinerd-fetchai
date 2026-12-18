@@ -81,6 +81,24 @@ class ExpressionParserTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             normalise.parse_plan_expression("(build_dragon times 2)")
 
+    def test_phase1_kinds_accepted(self) -> None:
+        # nexus-phase-1-industry: farm, factory, shopping_mall
+        for kind in ("farm", "factory", "shopping_mall"):
+            tree = normalise.parse_plan_expression(f"build_{kind}")
+            self.assertEqual(tree, {"t": "build", "kind": kind, "count": 1})
+            self.assertEqual(normalise.expr_to_string(tree), f"build_{kind}")
+        tree = normalise.parse_plan_expression(
+            "((build_farm times 2) and build_factory and build_shopping_mall)")
+        self.assertEqual([kid["kind"] for kid in tree["kids"]],
+                         ["farm", "factory", "shopping_mall"])
+
+    def test_system_prompt_lists_phase1_kinds_and_synonyms(self) -> None:
+        prompt = normalise.SYSTEM_PROMPT
+        # closed kinds line + synonym guidance for the phase-1 chain
+        self.assertIn("farm | factory | shopping_mall", prompt)
+        for phrase in ("grain farm", "plant/works", "mall/shopping centre", "shopping_mall"):
+            self.assertIn(phrase, prompt)
+
     def test_bad_range_rejected(self) -> None:
         with self.assertRaises(ValueError):
             normalise.parse_plan_expression("(build_house times (5 to 2))")
@@ -135,6 +153,14 @@ class NormaliseLetterTests(unittest.TestCase):
         self.assertEqual(req["op"], "plan_town")
         self.assertEqual(req["plan"], "((build_house times 3) and build_market)")
         self.assertEqual(req["tree"]["t"], "par")
+
+    def test_phase1_plan_becomes_plan_town(self) -> None:
+        with patch("normalise._llm_text_call",
+                   return_value=("add ((build_farm and build_factory) and build_shopping_mall)", 50)):
+            req = normalise.normalise_letter("build a grain farm, a factory and a mall")
+        self.assertEqual(req["op"], "plan_town")
+        self.assertEqual(req["plan"], "((build_farm and build_factory) and build_shopping_mall)")
+        self.assertEqual(req["meta"]["intent"], "add")
 
     def test_additive_marker_sets_intent(self) -> None:
         # explicit "more/additional" in the player's words forces "add",

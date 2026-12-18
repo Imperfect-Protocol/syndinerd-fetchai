@@ -65,6 +65,13 @@ RULES_GRAPH: dict[str, dict[str, Any]] = {
     }
     for kind, asset in ASSETS.items()
 }
+# nexus-phase-1-industry edges (derived from ASSETS above):
+#   build farm          requires town_hall (started), staff 4
+#   build factory       requires farm (started),     staff 10
+#   build shopping mall requires town_hall (started), staff 16
+# Mall SALES additionally need a road-connected factory (god.ts; the
+# simulator approximates that with a complete factory) — a placement rule,
+# not a build edge, so it is not in RULES_GRAPH.
 
 
 @dataclass(frozen=True)
