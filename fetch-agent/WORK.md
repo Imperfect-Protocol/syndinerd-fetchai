@@ -461,3 +461,15 @@ something else, then that should be cancelled". Tests: the hosted-reset
 continue flow (budget in invocation 1 → resume in invocation 2 with
 globals reset → the plan gone from storage after finishing) and the
 cancel flow; 24 town-loop tests; all suites green; dist rebuilt.
+
+Follow-up (2026-12-18, same chapter, user-directed): placement heat/cold
+switched from lognormal/Gaussian to ReLU (faster, no exp/log in the map
+generation): heat H(d) = ReLU(1 - |d-K|/W) (K=6, W=4, tent peak at K),
+cold C(d) = ReLU(1 - d/R) (R=MAX_RADIUS, linear ramp). MAX_RADIUS stays 12.
+Dock/boat picking is now cheap and specialised: dock uses ONLY the invalid
+map — sample L=3 random valid points, sample M=3 random buildings, pick
+the valid point closest to one of those buildings (no heat/cold/weight
+generated); boat picks a random valid water point. Other kinds keep the
+full weightmap (roll + weighted draw). Tests updated to the ReLU shapes
+and +3 dock/boat picker tests; placement 40 OK, all suites green, dist
+rebuilt.

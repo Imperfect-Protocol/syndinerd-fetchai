@@ -41,10 +41,9 @@ up with the standing sorry-reply.
     (`(1,1)` = north-east corner): verified live against the real town —
     `build car park at 5 6` ↔ local (42, 5), rot 0.
 - **AGENT-2 — the spatial maps (specified, executed exactly)**:
-  1. constants: `MAP_SIZE = 48`, `MAX_RADIUS = 18`,
-     `NO_FEATURE_DISTANCE = 49`, `HEAT_K = 6.0`, `HEAT_LOG_SIGMA = 0.5`,
-     `COLD_GAUSSIAN_SIGMA = 8.0`, `MERGE_SENSITIVITY = 8.0` (the user
-     tuned HEAT_K 8→6 and MAX_RADIUS 8→18);
+  1. constants: `MAP_SIZE = 48`, `MAX_RADIUS = 12`,
+     `NO_FEATURE_DISTANCE = 49`, `HEAT_K = 6.0`, `HEAT_WIDTH = 4.0`,
+     `MERGE_SENSITIVITY = 8.0`;
   2. `invalidmap[i, j] = 0 if valid(i, j) else 1` — the binary validity
      map, written to the bundle as uint8 (0/255);
   3. `square_outline_coords(r)`: every offset with
@@ -53,14 +52,19 @@ up with the standing sorry-reply.
      `NO_FEATURE_DISTANCE` (49) when nothing matches — no accumulation;
   4. valid cells scan for the nearest building and the nearest invalid
      cell; invalid cells get `heatmap = 0`, `coldmap = 1`;
-  5. `heatmap = lognormal_heat(raw)` — a lognormal peak at K = 6
-     (maximum 1), decaying on either side; the 49 sentinel → 0;
-  6. `coldmap = gaussian_cold(raw)` — a Gaussian decaying with the
-     distance from invalid terrain; the 49 sentinel → 0; invalid cells
-     stay exactly 1.0;
+  5. `heatmap = ReLU(1 - |d-K|/W)` — a tent peaking at K=6, width W=4
+     (zero at the edges and beyond); the 49 sentinel → 0;
+  6. `coldmap = ReLU(1 - d/R)` — a linear ramp decaying from distance 0
+     to R=MAX_RADIUS; the 49 sentinel → 0; invalid cells stay exactly 1.0;
   7. `weightmap = 1/(1 + exp(-8 × (heat - cold)))` — heat-dominated → 1,
      cold-dominated → 0, equal → 0.5, neither → 0.5;
   8. export: clip to [0,1], ×255, rint, clamp — uint8 for all maps.
+
+  Dock/boat cheap paths: docks skip heat/cold/weight generation (only the
+  invalid map is used) and pick by sampling L=3 random valid points and
+  M=3 random buildings, choosing the point closest to one of those
+  buildings; boats pick a random valid water point. Other kinds use the
+  full weightmap (roll + weighted draw).
 
   Building detection: GPT-corrected — the building map is the server's
   `bids` array (indexmap: 0 = empty, 1+ = building id) with the predicate

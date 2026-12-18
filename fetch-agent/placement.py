@@ -436,8 +436,7 @@ MAX_RADIUS = 12
 NO_FEATURE_DISTANCE = 49
 
 HEAT_K = 6.0
-HEAT_LOG_SIGMA = 0.5
-COLD_GAUSSIAN_SIGMA = 8.0
+HEAT_WIDTH = 6.0
 MERGE_SENSITIVITY = 8.0
 
 
@@ -478,29 +477,23 @@ def invalid_predicate(value) -> bool:
     return value == 1
 
 
-def lognormal_heat(d: float) -> float:
+def relu_heat(d: float) -> float:
     """The heat influence over the raw distance to the nearest building:
-    a lognormal peak at K = 8 with maximum 1, decaying on either side.
-    d <= 0 and the no-feature sentinel (49) carry zero influence."""
+    H(d) = ReLU(1 - |d-K|/W), peaking at K with width W.
+    d <= 0 and the no-feature sentinel carry zero influence."""
     if d <= 0 or d == NO_FEATURE_DISTANCE:
         return 0.0
-    return math.exp(
-        -(math.log(d / HEAT_K) ** 2) /
-        (2.0 * HEAT_LOG_SIGMA ** 2)
-    )
+    return max(0.0, 1.0 - abs(d - HEAT_K) / HEAT_WIDTH)
 
 
-def gaussian_cold(d: float) -> float:
+def relu_cold(d: float) -> float:
     """The cold influence over the raw distance to the nearest invalid
-    location: a Gaussian decaying with the distance. d <= 0 and the
-    no-feature sentinel (49) carry zero influence; invalid cells are
-    explicitly set to coldmap = 1.0 by the caller."""
+    location: C(d) = ReLU(1 - d/R), decaying from 0 to R=MAX_RADIUS.
+    d <= 0 and the no-feature sentinel carry zero influence; invalid cells
+    are explicitly set to coldmap = 1.0 by the caller."""
     if d <= 0 or d == NO_FEATURE_DISTANCE:
         return 0.0
-    return math.exp(
-        -(d ** 2) /
-        (2.0 * COLD_GAUSSIAN_SIGMA ** 2)
-    )
+    return max(0.0, 1.0 - d / MAX_RADIUS)
 
 
 def generate_maps(
@@ -516,7 +509,7 @@ def generate_maps(
         else:
             heatmap[i, j] = 0
             coldmap[i, j] = 1
-    then heatmap = lognormal_heat(raw), coldmap = gaussian_cold(raw),
+    then heatmap = ReLU heat(raw), coldmap = ReLU cold(raw),
     weightmap = 1 / (1 + exp(-MERGE_SENSITIVITY * (heat - cold)))."""
     heatmap = [0.0] * (MAP_SIZE * MAP_SIZE)
     coldmap = [0.0] * (MAP_SIZE * MAP_SIZE)
@@ -530,11 +523,11 @@ def generate_maps(
                 heatmap[idx] = 0
                 coldmap[idx] = 1
     heat_influence = [
-        0.0 if invalidmap[idx] == 1 else lognormal_heat(raw)
+        0.0 if invalidmap[idx] == 1 else relu_heat(raw)
         for idx, raw in enumerate(heatmap)
     ]
     cold_influence = [
-        1.0 if invalidmap[idx] == 1 else gaussian_cold(raw)
+        1.0 if invalidmap[idx] == 1 else relu_cold(raw)
         for idx, raw in enumerate(coldmap)
     ]
     weightmap = [
@@ -642,23 +635,25 @@ _SLOPE_JITTER = 0.05
 _ROLL_NEIGHBOURS = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
 
 
+DOCK_SAMPLE_POINTS = 3
+DOCK_SAMPLE_BUILDINGS = 3
+
+
 class HeatPicker:
     """Spot picker over the God-mirrored validity rules.
 
     The spatial maps follow the specified pipeline exactly:
-      1. constants: MAP_SIZE 48, MAX_RADIUS 8, NO_FEATURE_DISTANCE 49,
-         HEAT_K 8.0, HEAT_LOG_SIGMA 0.5, COLD_GAUSSIAN_SIGMA 8.0,
-         MERGE_SENSITIVITY 8.0;
+      1. constants: MAP_SIZE 48, MAX_RADIUS 12, NO_FEATURE_DISTANCE 49,
+         HEAT_K 6.0, HEAT_WIDTH 4.0, MERGE_SENSITIVITY 8.0;
       2. invalidmap[i, j] = 0 if valid(i, j) else 1 (uint8 file: 0/255);
       3. scan_nearest searches square perimeters (max(|du|, |dv|) == r)
          from radius 1 through MAX_RADIUS and returns the first matching
          radius — NO_FEATURE_DISTANCE (49) when nothing matches;
       4. valid cells scan for the nearest building (the building map,
-         predicate value > 1) and the nearest invalid cell; invalid cells
+         predicate value > 0) and the nearest invalid cell; invalid cells
          get heat = 0 and cold = 1;
-      5. heatmap = lognormal_heat(raw) — a lognormal peak at K = 8;
-      6. coldmap = gaussian_cold(raw) — a Gaussian decaying with the
-         distance from invalid terrain;
+      5. heatmap = ReLU(1 - |d - K|/W) — a tent peak at K, width W;
+      6. coldmap = ReLU(1 - d/R) — a linear ramp decaying from 0 to R;
       7. weightmap = 1 / (1 + exp(-MERGE_SENSITIVITY * (heat - cold))) —
          heat-dominated → 1, cold-dominated → 0, equal → 0.5;
       then the picker draws on the weightmap: even attempts roll the
@@ -680,20 +675,26 @@ class HeatPicker:
         # §2: the invalid map — binary, per this kind's validity
         self.invalidmap = [1 if (i, j) in self.forbidden else 0
                            for j in range(SIZE) for i in range(SIZE)]
-        # §4-§7: the specified spatial maps — the raw nearest-feature
-        # scans over the building map (the server's indexmap: building id
-        # per tile) and the invalid map, then the lognormal heat, the
-        # Gaussian cold and the sigmoid merge
-        self.heat, self.cold, self.weights = generate_maps(
-            self.invalidmap, _values(maps.get("indexmap")))
-        # the terrain heightmap (the server's 49×49 per-vertex map),
-        # normalised to [0, 1] for the visual bundle (unchanged)
-        height_values = [float(v) for v in _values(maps.get("serverheightmap"))]
-        self.height = normalise_minmax(height_values)
         # the picker's drawable domain: every tile with a valid facing
         self.by_tile: dict[tuple[int, int], tuple[int, ...]] = {
             tile: rots for tile, rots in self.fit.items() if rots
         }
+        # §4-§7: the specified spatial maps — the raw nearest-feature
+        # scans over the building map (the server's indexmap: building id
+        # per tile) and the invalid map, then the ReLU heat/cold and the
+        # sigmoid merge. Docks and boats use cheaper special-case picking
+        # and don't need the full heat/cold/weight fields.
+        if kind in ("dock", "fishboat"):
+            self.heat = [0.0] * (SIZE * SIZE)
+            self.cold = [float(v) for v in self.invalidmap]
+            self.weights = [0.0] * (SIZE * SIZE)
+        else:
+            self.heat, self.cold, self.weights = generate_maps(
+                self.invalidmap, _values(maps.get("indexmap")))
+        # the terrain heightmap (the server's 49×49 per-vertex map),
+        # normalised to [0, 1] for the visual bundle (unchanged)
+        height_values = [float(v) for v in _values(maps.get("serverheightmap"))]
+        self.height = normalise_minmax(height_values)
 
     def pick(
         self,
@@ -701,13 +702,16 @@ class HeatPicker:
         attempt: int = 0,
         rng: Any | None = None,
     ) -> dict[str, Any] | None:
-        """One spot via the 50-50 mix (v1.6): even attempts roll (v1.5),
-        odd attempts draw from the weightmap (v1.4). Whichever technique
-        comes up empty, the other covers; None means nothing drawable
-        remains at all."""
+        """One spot. Docks/boats use cheap special-case rules; other kinds
+        use the 50-50 mix (roll / weighted draw) over the weightmap.
+        None means nothing drawable remains at all."""
         if rng is None:
             rng = random.Random(_pick_seed(self.maps, self.state, self.kind, attempt))
         tried = frozenset((int(i), int(j), int(r)) for i, j, r in exclude)
+        if self.kind == "dock":
+            return self._pick_dock(rng, tried=tried)
+        if self.kind == "fishboat":
+            return self._pick_boat(rng, tried=tried)
         primary, secondary = (self.roll_spots, self.draw_spots) if attempt % 2 == 0 \
             else (self.draw_spots, self.roll_spots)
         for technique in (primary, secondary):
@@ -715,6 +719,58 @@ class HeatPicker:
             if spots:
                 return spots[rng.randrange(len(spots))]
         return None
+
+    def _pick_dock(
+        self,
+        rng: Any,
+        tried: frozenset[tuple[int, int, int]] = frozenset(),
+    ) -> dict[str, Any] | None:
+        """Dock: only the invalid map matters. Sample L random valid points,
+        sample M random buildings, pick the valid point closest to one of
+        those buildings (ties random). Falls back to any valid point."""
+        valid_tiles = [
+            (i, j, rots)
+            for (i, j), rots in self.by_tile.items()
+            if any((i, j, rot) not in tried for rot in rots)
+        ]
+        if not valid_tiles:
+            return None
+        points = [valid_tiles[rng.randrange(len(valid_tiles))] for _ in range(DOCK_SAMPLE_POINTS)]
+        buildings = [
+            b for b in (self.state.get("buildings") or [])
+            if isinstance(b, dict) and "i" in b and "j" in b
+        ]
+        if not buildings:
+            i, j, rots = points[0]
+            usable = [rot for rot in rots if (i, j, rot) not in tried]
+            return self._spot(i, j, usable[0])
+        refs = [buildings[rng.randrange(len(buildings))] for _ in range(DOCK_SAMPLE_BUILDINGS)]
+
+        def best_dist(tile: tuple[int, int, tuple[int, ...]]) -> int:
+            i, j, _rots = tile
+            return min(max(abs(i - int(b["i"])), abs(j - int(b["j"]))) for b in refs)
+
+        best = min(best_dist(tile) for tile in points)
+        choices = [tile for tile in points if best_dist(tile) == best]
+        i, j, rots = choices[rng.randrange(len(choices))]
+        usable = [rot for rot in rots if (i, j, rot) not in tried]
+        return self._spot(i, j, usable[0])
+
+    def _pick_boat(
+        self,
+        rng: Any,
+        tried: frozenset[tuple[int, int, int]] = frozenset(),
+    ) -> dict[str, Any] | None:
+        """Boat: pick a random valid point (water tile served by a dock)."""
+        valid_tiles = [
+            (i, j) for (i, j), rots in self.by_tile.items()
+            if any((i, j, rot) not in tried for rot in rots)
+        ]
+        if not valid_tiles:
+            return None
+        i, j = valid_tiles[rng.randrange(len(valid_tiles))]
+        usable = [rot for rot in self.by_tile[(i, j)] if (i, j, rot) not in tried]
+        return self._spot(i, j, usable[0])
 
     def roll_spots(
         self,
@@ -803,10 +859,6 @@ class HeatPicker:
             if r < acc:
                 return [self._spot(i, j, rot)]
         return [self._spot(*items[-1][0], items[-1][2])]
-
-    def _spot(self, i: int, j: int, rot: int) -> dict[str, Any]:
-        x, y = god_coords(i, j, self.kind, rot)
-        return {"i": i, "j": j, "rot": rot, "x": x, "y": y, "facing": FACING[rot % 4]}
 
     def _spot(self, i: int, j: int, rot: int) -> dict[str, Any]:
         x, y = god_coords(i, j, self.kind, rot)

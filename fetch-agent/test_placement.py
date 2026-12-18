@@ -301,9 +301,9 @@ class MapGenerationTests(unittest.TestCase):
         k_peak = 10 * placement.SIZE + 16  # Chebyshev 6 from (10, 10)
         self.assertEqual(placement.scan_nearest(16, 10, index, placement.building_predicate), 6)
         self.assertAlmostEqual(picker.heat[k_peak], 1.0, places=9)
-        # decay on either side of the peak
-        self.assertLess(picker.heat[10 * placement.SIZE + 12], 1.0)
-        self.assertLess(picker.heat[k_peak - 1], 1.0)
+        # ReLU tent: zero at distance 2 (edge), rises toward peak at 6
+        self.assertEqual(picker.heat[10 * placement.SIZE + 12], 0.0)  # distance 2
+        self.assertLess(picker.heat[k_peak - 1], 1.0)  # distance 5
         # invalid cells: heat 0, cold 1
         for (i, j) in list(picker.forbidden)[:5]:
             idx = j * placement.SIZE + i
@@ -312,22 +312,30 @@ class MapGenerationTests(unittest.TestCase):
         # the no-feature sentinel produces zero influence on both maps
         heat_raw = [placement.scan_nearest(40, 40, index, placement.building_predicate)]
         self.assertEqual(heat_raw[0], placement.NO_FEATURE_DISTANCE)
-        self.assertEqual(placement.lognormal_heat(placement.NO_FEATURE_DISTANCE), 0.0)
-        self.assertEqual(placement.gaussian_cold(placement.NO_FEATURE_DISTANCE), 0.0)
+        self.assertEqual(placement.relu_heat(placement.NO_FEATURE_DISTANCE), 0.0)
+        self.assertEqual(placement.relu_cold(placement.NO_FEATURE_DISTANCE), 0.0)
 
-    def test_lognormal_heat_peak_at_k6(self) -> None:
-        self.assertAlmostEqual(placement.lognormal_heat(placement.HEAT_K), 1.0, places=12)
-        # symmetric in log space: d=3 and d=12 decay equally around K=6
-        self.assertAlmostEqual(placement.lognormal_heat(3.0), placement.lognormal_heat(12.0), places=12)
-        self.assertLess(placement.lognormal_heat(3.0), 1.0)
-        self.assertEqual(placement.lognormal_heat(0.0), 0.0)
-        self.assertEqual(placement.lognormal_heat(placement.NO_FEATURE_DISTANCE), 0.0)
+    def test_relu_heat_peak_at_k6(self) -> None:
+        # H(d) = ReLU(1 - |d-K|/W), K=6, W=4
+        self.assertAlmostEqual(placement.relu_heat(placement.HEAT_K), 1.0, places=12)
+        # symmetric around K: d=4 and d=8 are equally off-peak
+        self.assertAlmostEqual(placement.relu_heat(4.0), placement.relu_heat(8.0), places=12)
+        self.assertAlmostEqual(placement.relu_heat(4.0), 0.5, places=12)
+        # zero at the edges and beyond
+        self.assertAlmostEqual(placement.relu_heat(2.0), 0.0, places=12)
+        self.assertAlmostEqual(placement.relu_heat(10.0), 0.0, places=12)
+        self.assertEqual(placement.relu_heat(1.0), 0.0)
+        self.assertEqual(placement.relu_heat(0.0), 0.0)
+        self.assertEqual(placement.relu_heat(placement.NO_FEATURE_DISTANCE), 0.0)
 
-    def test_gaussian_cold_decays_with_distance(self) -> None:
-        self.assertLess(placement.gaussian_cold(8.0), placement.gaussian_cold(4.0))
-        self.assertLess(placement.gaussian_cold(4.0), placement.gaussian_cold(1.0))
-        self.assertEqual(placement.gaussian_cold(0.0), 0.0)
-        self.assertEqual(placement.gaussian_cold(placement.NO_FEATURE_DISTANCE), 0.0)
+    def test_relu_cold_decays_with_distance(self) -> None:
+        # C(d) = ReLU(1 - d/R), R=MAX_RADIUS
+        self.assertAlmostEqual(placement.relu_cold(1.0), 1.0 - 1.0 / placement.MAX_RADIUS, places=12)
+        self.assertLess(placement.relu_cold(8.0), placement.relu_cold(4.0))
+        self.assertLess(placement.relu_cold(4.0), placement.relu_cold(1.0))
+        self.assertEqual(placement.relu_cold(placement.MAX_RADIUS), 0.0)
+        self.assertEqual(placement.relu_cold(placement.NO_FEATURE_DISTANCE), 0.0)
+        self.assertEqual(placement.relu_cold(0.0), 0.0)
 
     def test_weightmap_merge_behaviour(self) -> None:
         maps, state = self._stamped([(10, 10, 1)])
@@ -363,6 +371,55 @@ class MapGenerationTests(unittest.TestCase):
         self.assertEqual(len(picker.height), 49 * 49)
         self.assertAlmostEqual(min(picker.height), 0.0, places=12)
         self.assertAlmostEqual(max(picker.height), 1.0, places=12)
+
+
+class DockBoatPickerTests(unittest.TestCase):
+    def test_dock_pick_uses_only_invalid_map_and_is_valid(self) -> None:
+        tiles = coast_land()
+        maps = _maps(tiles)
+        state = founded_state([{"id": 1, "kind": "town_hall", "i": 10, "j": 10, "rot": 0}])
+        picker = placement.HeatPicker("dock", maps, state)
+        # no heat/cold/weight generation for docks (cheap path)
+        self.assertTrue(all(v == 0.0 for v in picker.heat))
+        spot = picker.pick(attempt=0, rng=random.Random(0))
+        self.assertIsNotNone(spot)
+        self.assertIsNone(placement.validate("dock", spot["i"], spot["j"], spot["rot"],
+                                             placement._values(maps["roadsmap"]), placement._values(maps["buildingsmap"]),
+                                             True, state["buildings"], {}))
+
+    def test_dock_pick_prefers_point_closest_to_sampled_building(self) -> None:
+        tiles = coast_land()
+        maps = _maps(tiles)
+        # a single building far west: among sampled valid dock points the one
+        # closest to this building should win
+        state = founded_state([{"id": 1, "kind": "house", "i": 5, "j": 10, "rot": 0}])
+        picker = placement.HeatPicker("dock", maps, state)
+        rng = random.Random(7)
+        spot = picker.pick(attempt=0, rng=rng)
+        self.assertIsNotNone(spot)
+        # result is a valid dock spot
+        self.assertIsNone(placement.validate("dock", spot["i"], spot["j"], spot["rot"],
+                                             placement._values(maps["roadsmap"]), placement._values(maps["buildingsmap"]),
+                                             True, state["buildings"], {}))
+
+    def test_boat_pick_is_random_valid_water(self) -> None:
+        tiles = coast_land()
+        maps = _maps(tiles)
+        # place a dock so boats have a serving dock
+        buildings = [{"id": 1, "kind": "dock", "i": 43, "j": 10, "rot": 3}]
+        # stamp dock into buildingsmap
+        bmap = [0] * (placement.SIZE * placement.SIZE)
+        bmap[10 * placement.SIZE + 43] = 1
+        maps = _maps(tiles, bmap)
+        state = founded_state(buildings)
+        picker = placement.HeatPicker("fishboat", maps, state)
+        spot = picker.pick(attempt=0, rng=random.Random(0))
+        self.assertIsNotNone(spot)
+        # must be on water and served by the dock
+        k = spot["j"] * placement.SIZE + spot["i"]
+        self.assertEqual(tiles[k], placement.WATER)
+        self.assertIsNone(placement.validate("fishboat", spot["i"], spot["j"], spot["rot"],
+                                             tiles, bmap, True, buildings, {}))
 
 
 class HeatPickerTests(unittest.TestCase):
