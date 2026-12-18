@@ -23,17 +23,16 @@ Rules (WORK.md, town-planner-loop):
 
 import copy
 import json
-import logging
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Any
 
 import placement
 from god_client import GodClient
+from llm_client import _float_env
 from planner import Planner
 from simulator import COMMAND_LABELS
-
-LOGGER = logging.getLogger("shipmas.town_loop")
 
 COMMAND_TO_KIND = {f"build {label}": kind for kind, label in COMMAND_LABELS.items()}
 
@@ -136,6 +135,11 @@ def _build_with_coords(
             day=day, credits=credits)
 
     picker = placement.HeatPicker(kind, maps, state)
+    # maps go to files (AGENT_LOG_MAPS_DIR), never to the log
+    maps_dir = os.environ.get("AGENT_LOG_MAPS_DIR", "").strip()
+    maps_path = placement.write_maps_file(maps_dir, kind, picker) if maps_dir else None
+    if maps_path is not None:
+        emit(f"placement maps written: {maps_path}")
     if not picker.by_tile:
         diagnosis = placement.find_spot(kind, maps, state)
         reason = (diagnosis or {}).get("reason") or "every placement is invalid"
@@ -159,7 +163,9 @@ def _build_with_coords(
         tries += 1
         tried.add((spot["i"], spot["j"], spot["rot"]))
         command = f"build {label} at {spot['x']} {spot['y']} facing {spot['facing']}"
-        emit(json.dumps({"event": "plan_try", "attempt": attempt + 1, "spot": f"{spot['x']},{spot['y']}",
+        emit(json.dumps({"event": "plan_try", "attempt": attempt + 1,
+                         "spot": f"{spot['x']},{spot['y']}",
+                         "local": f"{spot['i']},{spot['j']}",
                          "facing": spot['facing']}, ensure_ascii=False))
         try:
             res = god.command(code, command)
@@ -180,6 +186,9 @@ def _build_with_coords(
         effects = res.get("effects") or {} if isinstance(res, dict) else {}
         reply = str(res.get("reply") or "").strip() if isinstance(res, dict) else ""
         if effects.get("placed"):
+            if maps_path is not None:
+                with open(maps_path, "a", encoding="utf-8") as fh:
+                    fh.write(f"local={spot['i']},{spot['j']}\n")
             return command, res
         last_reply = reply  # refused / pending / unexpected: next candidate
 
@@ -196,24 +205,29 @@ def run_plan(
     code: str,
     tree: dict[str, Any],
     *,
-    max_steps: int = 50,
-    time_budget_seconds: float = 6.0,
+    deadline: float | None = None,
     log: Any | None = None,
     state: dict[str, Any] | None = None,
 ) -> LoopResult:
-    """Execute the wish tree against the live town, step by step.
+    """Execute the wish tree against the live town, step by step, until
+    the absolute time budget expires or no more steps remain.
 
-    `state` optionally provides a freshly read town snapshot (used when
-    the caller already fetched state to bake additive wishes into the
-    tree), so the loop starts from exactly that state instead of fetching
-    a second one."""
-    # hosted ctx.logger has only single-string .info; local default is DEBUG
-    emit = log.info if log is not None else (lambda message: LOGGER.debug(message))
+    `deadline` is an absolute `time.monotonic()` timestamp (the request's
+    entry time plus the reply SLA, minus a safety margin, threaded from
+    the chat handler). When omitted the loop takes its own timestamp and
+    adds the SLA. `state` optionally provides a freshly read town snapshot
+    (used when the caller already fetched state to bake additive wishes
+    into the tree), so the loop starts from exactly that state instead of
+    fetching a second one."""
+    # hosted ctx.logger has only single-string .info; no logger -> silent
+    # (ctx.logger is the only logging channel — never stderr)
+    emit = log.info if log is not None else (lambda message: None)
     planner = Planner(tree, code)
     executed: list[str] = []
     warnings: list[str] = []
     seen: set[str] = set()
-    deadline = time.monotonic() + time_budget_seconds
+    if deadline is None:
+        deadline = time.monotonic() + _float_env("AGENT_SLA_SECONDS", 15.0)
 
     def note(step_warnings: list[str]) -> None:
         for warning in step_warnings:
@@ -241,7 +255,7 @@ def run_plan(
 
     while True:
         day, credits = snapshot(state)
-        if len(executed) >= max_steps or time.monotonic() >= deadline:
+        if time.monotonic() >= deadline:
             return LoopResult("budget", executed, warnings,
                               "reply budget reached part-way; say continue",
                               day=day, credits=credits)

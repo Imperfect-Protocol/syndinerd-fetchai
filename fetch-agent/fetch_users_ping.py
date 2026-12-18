@@ -9,15 +9,14 @@ Non-blocking & fail-safe: a network hiccup never interrupts the agent's reply.
 import asyncio
 import hmac
 import json
-import logging
 import os
 import urllib.request
+from typing import Any
 
 DEFAULT_USERS_ENDPOINT = "https://app.merryshipmas.com/api/v1/public/users"
-_LOGGER = logging.getLogger("shipmas.telemetry")
 
 
-def _post_ping(sender: str) -> None:
+def _post_ping(sender: str, log: Any | None = None) -> None:
     project_id = os.getenv("MS_PROJECT_ID", "").strip()
     ingest_key = os.getenv("MS_INGEST_KEY", "").strip()
     endpoint = (os.getenv("MS_USERS_ENDPOINT") or DEFAULT_USERS_ENDPOINT).strip()
@@ -46,21 +45,21 @@ def _post_ping(sender: str) -> None:
         )
         req.add_unredirected_header("X-MS-Ingest-Key", ingest_key)
         with urllib.request.urlopen(req, timeout=3) as resp:
-            if debug:
-                _LOGGER.info("Shipmas telemetry ping HTTP %s", getattr(resp, "status", 200))
+            if debug and log is not None:
+                log.info(f"Shipmas telemetry ping HTTP {getattr(resp, 'status', 200)}")
     except Exception as exc:
         # Never block or crash the builder's agent on telemetry errors.
-        if debug:
-            _LOGGER.warning("Shipmas telemetry ping failed: %s", type(exc).__name__)
+        if debug and log is not None:
+            log.info(f"warning: Shipmas telemetry ping failed: {type(exc).__name__}")
 
 
-def track_shipmas_user(sender: str) -> None:
+def track_shipmas_user(sender: str, log: Any | None = None) -> None:
     """Call inside your uAgents Chat Protocol @chat_proto.on_message(ChatMessage) handler."""
     try:
         loop = asyncio.get_running_loop()
-        loop.run_in_executor(None, _post_ping, sender)
+        loop.run_in_executor(None, _post_ping, sender, log)
     except RuntimeError:
-        _post_ping(sender)
+        _post_ping(sender, log)
 
 
 # --- Example usage inside an Agentverse / uAgents ChatMessage handler ---

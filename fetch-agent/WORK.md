@@ -265,3 +265,211 @@ shared (`scan_tiles`) by the deterministic reference (candidates/
 find_spot) and the picker. 37 placement tests (cold field, mean
 normalisation, curve responses, pipeline arithmetic, never-picks-
 forbidden); all suites green.
+
+Follow-up (2026-12-17, same chapter, user-directed): v1.5 THE ROLL replaces
+the weighted-random draw. The weightmap (heat - cold) inverted upside down
+is a terrain; ROLL_BALLS=10 balls drop on uniformly random squares and roll
+downhill (greedy steepest ascent on weight, 8-connected - the discrete
+gradient) to local maxima; the pick is one of the ROLL_K_BEST=3 best
+resting spots at random (seeded RNG - reproducible). The terrain under the
+balls is `-(BFS distance to the nearest drawable tile) + 0.05*jitter` off
+the drawable ground, so balls dropped in forbidden wilderness always roll
+into town (the old flat-crater attempt stalled there); refused spots become
+craters and each refusal sends the next roll elsewhere. Killed the v1.4
+clamping bug it exposed: weights stay raw (heat - cold may dip negative) -
+the cold baseline had flattened boats to zero weight everywhere; by_tile is
+now every tile with a valid facing, no weight filter. 36 placement tests
+(roll determinism/ranking/drawability, variety across attempts, cluster-at-
+ridge medians), 19 town-loop tests; all suites green; dist rebuilt.
+
+Follow-up (2026-12-17, same chapter, user-directed): COLD_WIDTH widened
+1.0 -> 4.0 — the cold halo now reaches ~4x farther from every forbidden
+area, so new builds land farther apart ("everything is too close"). The
+centre tile keeps positive weight (~0.15 vs the rim's negative); knob is
+the COLD_WIDTH constant in placement.py. Also fixed the mix fallback test
+(stub restore). 38 placement tests; all suites green; dist rebuilt.
+
+## maps-visual-debug
+
+- **Who:** Big Pickle (opencode)
+- **Started:** 2026-12-17
+- **Status:** Done
+- **Completed:** 2026-12-17
+
+User request: see the placement maps. Each build step now logs its three
+maps as `name=0x…` uint8 hex tokens at DEBUG level (hosted runners stay
+quiet) — heat (the attraction response), cold (the penalty response) and
+the combined weight map, each min-max scaled to 0..255 (`placement.
+maps_hex(picker)`, `quantise_to_uint8`). The `plan_try` event gained the
+picked LOCAL tile (`"local": "i,j"`) so the marker can be overlaid. New
+`tools/maptopng.py`: dependency-free converter (stdlib zlib/struct PNG
+writer) — takes `name=0x…` args or a pasted log line (`--line`), renders
+each 48×48 map as a grayscale PNG (bright = high) upscaled by `--scale`,
+with `--i/--j` painting the picked tile magenta. `tools/test_maptopng.py`
+(6 tests: parsing incl. log-line extraction, square-grid validation,
+marker, PNG round-trip via zlib).
+
+Usage:
+  python3 tools/maptopng.py --line "<placement maps log line>" --out /tmp/pngs --i 17 --j 23
+
+Follow-up (same chapter): the maps ride the ctx.logger channel (`emit`) so
+they land in the HOSTED agent's `avctl hosting logs` — one plain
+single-string line per build step, `name=0x…` tokens, parseable straight
+from the hosted log by the tool. Test asserts the line reaches a fake
+ctx.logger.
+
+Follow-up (same chapter, user-directed): maps go to FILES, not to the
+log. New agent option `--log-maps <directory>` (sets
+`AGENT_LOG_MAPS_DIR`, also readable straight from .env): each build step
+writes one bundle file `<dir>/<kind>-<seq>.txt` with
+`heat=0x… cold=0x… weights=0x…` (uint8, min-max scaled) and, after a
+successful placement, appends the picked local tile as `local=i,j`. The
+ctx.logger only receives a one-line pointer ("placement maps written:
+<path>"). `tools/maptopng.py` now opens such bundle files directly
+(positional file path) and auto-marks the picked tile from the `local=`
+line (--i/--j still override). 8 tool tests, 20 town-loop tests (bundle
+written + marker + pointer line), all suites green; dist rebuilt.
+
+Follow-up (same chapter, user-directed): maptopng got the bulk workflow —
+`python3 tools/maptopng.py <dir>` walks one level (files only, non-bundle
+files skipped with a note) and converts every bundle;
+`maptopng.py <file>` converts a single one. Output naming is
+`<stem>_heat.png`, `<stem>_cold.png`, `<stem>_weight.png` (the bundle
+token renamed weights->weight) next to the input file, or in `--out`;
+default upscale 8. The single-text `parse_pairs(text)` keeps --line
+support. 9 tool tests (dir walk with skip, single file, naming, errors);
+all suites green; dist rebuilt.
+
+Follow-up (same chapter, user-directed): ctx.logger is THE ONLY LOGGER —
+no module-level stderr logging anywhere. `logging.basicConfig` and every
+module LOGGER removed (agent.py, town_loop.py, normalise.py,
+fetch_users_ping.py). All diagnostics thread the passed logger: emit is a
+silent no-op when no logger is given; warnings ride ctx.logger.info as
+single strings ("warning: …"); the LLM prompt/output debug lines go
+through ctx.logger.debug; the telemetry ping's debug lines take an
+optional log. The chat handler passes ctx.logger into pairing
+persistence/rehydration, telemetry and the whole task flow. The CLI's
+--debug now wires a stdout shim (stdout, never stderr) into the CLI-only
+paths. 20 town-loop tests (incl. the maps-via-ctx.logger assertion), all
+suites green.
+
+Verified: render of a real picker's coast map produces heat/cold/weights
+PNGs with the marker on a bright ridge; all suites green; dist rebuilt.
+
+## local-run-port-conflict
+
+- **Who:** Big Pickle (opencode)
+- **Started:** 2026-12-17
+- **Status:** Done
+- **Completed:** 2026-12-17
+
+`./agent.sh run` crashed with `[Errno 48] address already in use` on port
+8001: a stale agent instance from an earlier run was still holding the
+port, so every new run flooded tracebacks. Fixed: agent.sh now stops stale
+instances of this project's agent (matched by the project's python path +
+agent.py), fails with a clear message and an `AGENT_PORT=<port>` hint when
+the port is still busy, and only then starts. Verified: clean boot
+(Almanac registered, manifest published, mailbox client up), double-run
+works; the "Event loop is closed" lines seen earlier were shutdown noise
+from the kill, not the crash.
+
+Follow-up (2026-12-17, same chapter, user-directed): steps 4/5 switched to
+min/max normalisation — find each map's min and max and scale every value
+(min → 0, max → 1; a constant map stays zeroed). Both fields now land in
+[0, 1]: the sigmoid carries a real gradient (low near buildings, high far
+from them) and the uint8 images show the gradient instead of saturating.
+The weightmap is dark near buildings and bright far from them, so
+placement spreads buildings apart.
+
+Follow-up (2026-12-17, same chapter, user-directed): the bundle carries the
+terrain heightmap too — the server's 49×49 per-vertex `serverheightmap`
+min-max normalised to [0, 1] and written as `height=0x…` (a constant
+heightmap renders zeroed; the tool renders any square size). collect_cold
+accepts plain sets (frozenset key for the cache).
+
+Follow-up (2026-12-17, same chapter, user-directed, executed verbatim):
+the map generation was REWRITTEN to the given specification — wholesale.
+collect_heat: every VALID destination accumulates factor(building) ×
+distance² per building (buildings only, roads removed; location = the
+stored anchor; squared Euclidean); collect_cold: every square
+accumulates distance² to every INVALID location (the quadruple loop
+factored algebraically — per-column/per-row counts — identical result,
+verified against a naive reference on sampled tiles); normalise each by
+its mean CONTRIBUTION (total/heat_count, total/cold_count); merge with
+the logistic sigmoid `1/(1+exp(-8×(heat-cold)))` (sensitivity 8.0) in the
+numerically stable form (the naive exp overflows — the normalised fields
+span far beyond [0,1] because the cold map sums ~96 contributions per
+square versus one per building); files map [0,1]→[0,255] uint8 (clamped
+— the normalised values saturate, the images are white where values
+exceed 1). Verification per the spec's list: independence, buildings-
+only heat, invalid-only cold, sigmoid-only merge, expected behaviour
+(equal→0.5, cold→0, heat→1), 48×48, uint8 range. The weightmap is
+near-uniform under this pipeline (the sigmoid saturates), so placement
+picks spread across the drawable ground; the roll/draw/mix plumbing is
+unchanged. 34 placement tests; all suites green; dist rebuilt.
+
+Follow-up (2026-12-17, same chapter, user-directed, ChatGPT-reviewed spec):
+the spatial maps were REWRITTEN wholesale to the specified pipeline —
+square-outline nearest-feature search (perimeters r=1..18, Chebyshev, HEAT_K=6 after the user's tuning,
+first match, 49 when nothing), the raw scans over the building map (bids,
+predicate value > 0 per GPT's correction — the naive value > 1 missed
+building id 1) and the invalid map (== 1), lognormal heat (peak at K=8,
+maximum 1), Gaussian cold (decaying from invalid terrain), the sigmoid
+merge (sensitivity 8: heat→1, cold→0, equal→0.5, neither→0.5), invalid
+cells fixed at heat=0/cold=1 (the distributions apply to valid cells
+only — the Gaussian pass was smoothing the explicit 1.0 to 0.9922 until
+fixed), the uint8 export (clip [0,1] ×255 rint clamp; the invalidmap
+0/255). The bundle carries heat/cold/weight/invalid/height. The old
+factor-weighted accumulation, min-max/mean normalisations and Lorentzian
+curves are gone (no min-max, no distance accumulation — the search
+returns radii). 37 placement tests (outline coords, scan, distributions,
+merge, export, 49-sentinel), 20 town-loop tests; all suites green; dist
+rebuilt. Rendered check: the FakeGod fixture (unstamped indexmap) shows
+0.5 over open ground and 0 on the invalid borders; the live behaviour is
+driven by the real stamped bids.
+
+Follow-up (2026-12-18, same chapter, user-directed): the loop budget is now
+an ABSOLUTE TIME deadline — the request's entry timestamp (taken in
+handle_user_query) plus the reply SLA (AGENT_SLA_SECONDS, default 15)
+minus a 3-second safety margin (LOOP_MARGIN_SECONDS: the reply send plus
+one in-flight step must always fit inside the handler's SLA guard). The
+per-step budget (max_steps=50) and the fixed 6s time budget are gone:
+run_plan(god, code, tree, *, deadline, log, state) loops until
+time.monotonic() >= deadline or no more steps. The deadline threads from
+the handler through run_specialist_task -> run_god_task ->
+_run_town_plan -> run_plan (resumes get a fresh window). The budget
+result and the "say continue" resume flow are unchanged. Tests: the
+budget test rewritten to absolute-time semantics (a past deadline
+returns budget immediately with nothing sent; a live deadline finishes
+the wish) + a generous-deadline run; 21 town-loop tests; all suites
+green. MAX_RADIUS tuned 18 -> 12 (the user's call) — the map generation
+per step is back under ~1s.
+
+Follow-up (2026-12-18, same chapter, user-directed): the `continue` flow
+survives hosted invocations and cancels on any other message. The pending
+plan now PERSISTS in Agent Storage (the hosted runner resets globals
+between invocations — the budget reply promised `continue` but the next
+invocation started with an empty memory map, so `continue` fell through
+to the God as chat): load_persisted_plan rehydrates the wish tree before
+each message (alongside the pairing), persist_pending_plan mirrors the
+memory state at the end of every invocation (and removes the storage
+entry when the plan is finished/cancelled). Resume-word matching tolerates
+punctuation (`continue.`, ` Continue `, `go on!`) and gained `resume`.
+AND: any NON-resume message cancels the pending plan (memory + storage via
+the end-of-invocation mirror) — "if I don't say continue, and I say
+something else, then that should be cancelled". Tests: the hosted-reset
+continue flow (budget in invocation 1 → resume in invocation 2 with
+globals reset → the plan gone from storage after finishing) and the
+cancel flow; 24 town-loop tests; all suites green; dist rebuilt.
+
+Follow-up (2026-12-18, same chapter, user-directed): placement heat/cold
+switched from lognormal/Gaussian to ReLU (faster, no exp/log in the map
+generation): heat H(d) = ReLU(1 - |d-K|/W) (K=6, W=4, tent peak at K),
+cold C(d) = ReLU(1 - d/R) (R=MAX_RADIUS, linear ramp). MAX_RADIUS stays 12.
+Dock/boat picking is now cheap and specialised: dock uses ONLY the invalid
+map — sample L=3 random valid points, sample M=3 random buildings, pick
+the valid point closest to one of those buildings (no heat/cold/weight
+generated); boat picks a random valid water point. Other kinds keep the
+full weightmap (roll + weighted draw). Tests updated to the ReLU shapes
+and +3 dock/boat picker tests; placement 40 OK, all suites green, dist
+rebuilt.

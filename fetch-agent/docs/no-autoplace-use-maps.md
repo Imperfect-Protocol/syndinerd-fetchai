@@ -40,42 +40,37 @@ up with the standing sorry-reply.
   - `god_coords(i, j, kind, rot)` converts to the God's 1-based coords
     (`(1,1)` = north-east corner): verified live against the real town —
     `build car park at 5 6` ↔ local (42, 5), rot 0.
-- **AGENT-2 v1.1 — heat-weighted random picking** (user-directed change:
-  buildings were clumping; the deterministic road-proximity scorer is
-  replaced for SPOT CHOICE while the validity rules stay):
-   1. **Accumulate** a 48×48 heat score (x): every building adds
-      `distance-to-footprint × factor(kind)` (Manhattan, exact via
-      per-axis intervals) — house 1, town hall 2, market 1.5, roads 0.5,
-      everything else 0.5 — accumulated over the whole plot. With no
-      buildings at all the field is the distance from the plot's centre.
-   2. **Accumulate the cold map**: distance (factor 1) from every
-      FORBIDDEN tile — a tile no facing of this kind may occupy (water,
-      occupied, roads/concrete, unreachable corners). No forbidden tiles
-      ⇒ no cold at all.
-   3. **Normalise the heat map** by the plot's mean heat
-      (`total_heat / 2304`) — the average is exactly 1.0 at any density.
-   4. **Normalise the cold map** by its own mean.
-   5. **Invert the heat map**: `HEAT_WIDTH / ((h - MIN_HEAT)² +
-      HEAT_WIDTH)` with MIN_HEAT = 0.2 (a fraction of the mean) and
-      HEAT_WIDTH = 1 — the draw peaks where the score sits at 20% of the
-      plot's average.
-   6. **Invert the cold map**: `COLD_WIDTH / (c² + COLD_WIDTH)` with
-      COLD_WIDTH = 1 — the penalty peaks ON the forbidden tiles (c = 0)
-      and decays outward: a soft repulsion halo around every illegal
-      area, so placements also keep their distance from water, roads and
-      standing buildings.
-   7. **Weightmap = heat − cold**, clamped at 0, with forbidden tiles
-      hard-zeroed (legality is never left to the soft field).
-   8. **Draw** one square by weighted random; the tile's first valid
-      facing (rot 0..3 order) is used. Randomness is seeded from
-      observable state (town seed, day, kind, attempt) — random-feeling
-      but reproducible, and the refusal ladder still walks a different
-      spot per attempt.
+- **AGENT-2 — the spatial maps (specified, executed exactly)**:
+  1. constants: `MAP_SIZE = 48`, `MAX_RADIUS = 12`,
+     `NO_FEATURE_DISTANCE = 49`, `HEAT_K = 6.0`, `HEAT_WIDTH = 4.0`,
+     `MERGE_SENSITIVITY = 8.0`;
+  2. `invalidmap[i, j] = 0 if valid(i, j) else 1` — the binary validity
+     map, written to the bundle as uint8 (0/255);
+  3. `square_outline_coords(r)`: every offset with
+     `max(abs(u), abs(v)) == r`; `scan_nearest(i, j, map, predicate)`:
+     perimeters r = 1..MAX_RADIUS, OOB ignored, the first matching radius,
+     `NO_FEATURE_DISTANCE` (49) when nothing matches — no accumulation;
+  4. valid cells scan for the nearest building and the nearest invalid
+     cell; invalid cells get `heatmap = 0`, `coldmap = 1`;
+  5. `heatmap = ReLU(1 - |d-K|/W)` — a tent peaking at K=6, width W=4
+     (zero at the edges and beyond); the 49 sentinel → 0;
+  6. `coldmap = ReLU(1 - d/R)` — a linear ramp decaying from distance 0
+     to R=MAX_RADIUS; the 49 sentinel → 0; invalid cells stay exactly 1.0;
+  7. `weightmap = 1/(1 + exp(-8 × (heat - cold)))` — heat-dominated → 1,
+     cold-dominated → 0, equal → 0.5, neither → 0.5;
+  8. export: clip to [0,1], ×255, rint, clamp — uint8 for all maps.
 
-   Shared validity scan: `scan_tiles()` (tile → the rots that fit) feeds
-   both the deterministic reference (`candidates`/`find_spot`, kept for
-   the no-spot diagnostics) and the picker, so the legality rules live in
-   one place.
+  Dock/boat cheap paths: docks skip heat/cold/weight generation (only the
+  invalid map is used) and pick by sampling L=3 random valid points and
+  M=3 random buildings, choosing the point closest to one of those
+  buildings; boats pick a random valid water point. Other kinds use the
+  full weightmap (roll + weighted draw).
+
+  Building detection: GPT-corrected — the building map is the server's
+  `bids` array (indexmap: 0 = empty, 1+ = building id) with the predicate
+  `value > 0`, so every building (including the town hall, id 1) is a
+  heat source; the invalid predicate is `value == 1`. The naive
+  `value > 1` would have missed building id 1.
 - **AGENT-3 — `town_loop.py` coords flow**: every build step fetches the
   maps once, runs the placement pipeline (accumulate heat → cold map →
   normalise both → invert both → weightmap → draw), and issues
@@ -118,3 +113,26 @@ remains the reliable path.)
 - Live end-to-end (real God): `build car park at 5 6` placed a Car Park
   (id 24, local (42,5), 300 credits); `build dock` / `build dock at 10 20`
   refused for affordability with nothing placed — no auto-place anywhere.
+
+## Seeing the maps
+
+The maps are never logged — the agent writes them to FILES with
+`--log-maps <directory>` (or `AGENT_LOG_MAPS_DIR` in the environment):
+each build step produces one bundle file `<dir>/<kind>-<seq>.txt` with
+`heat=0x… cold=0x… weight=0x… height=0x…` (uint8, min-max scaled to
+0..255, bright = high) — `heat` is the normalised attraction map, `cold`
+the normalised penalty map, `weight` the sigmoid merge, `height` the
+terrain's 49×49 per-vertex heightmap min-max normalised to [0, 1] — and
+appends the picked local tile as `local=i,j` after a successful
+placement. `tools/maptopng.py` walks a directory (one level, files only,
+non-bundles skipped) or converts a single bundle, writing
+`<stem>_<map>.png` next to the file — or into `--out`:
+
+```bash
+./agent.sh run --log-maps /tmp/maps   # or AGENT_LOG_MAPS_DIR=/tmp/maps
+python3 tools/maptopng.py /tmp/maps                # every bundle -> /tmp/maps/*_heat/_cold/_weight.png
+python3 tools/maptopng.py /tmp/maps/house-0002.txt # one bundle
+python3 tools/maptopng.py /tmp/maps --out /tmp/pngs
+```
+Default upscale is 8 (384×384); `--scale` overrides. The picked tile is
+marked magenta from the bundle's `local=` line; `--i/--j` override.

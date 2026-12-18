@@ -3,6 +3,8 @@
 !.env.example
 node_modules/
 .venv/
+.tmp/
+tmp/
 __pycache__/
 *.pyc
 .vercel/
