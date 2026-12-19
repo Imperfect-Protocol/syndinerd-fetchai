@@ -897,4 +897,7 @@ start of `normalise_letter` before the quick parser, word count and LLM call.
 Tests: `test_collaboration_thread_counts_only_latest_message` (260-word
 context + old turns + short latest `Wish: build town hall` reaches LLM with
 only the latest text, no `prompt_too_long`) and plain-message preservation.
+Verified: 242 tests OK; committed `0895122`; rebuilt `dist/` and
+`wasmer-bundle/`; deployed Agentverse (running) and Wasmer app `0.1.16`
+(root 200 `status: ok`).
 
