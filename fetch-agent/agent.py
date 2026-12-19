@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import answer
 from collections import OrderedDict
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -38,6 +39,7 @@ from god_client import GodClient
 from llm_client import complete_sync, resolve_llm_config
 from normalise import expr_to_string, normalise_letter, parse_plan_expression, render_plan, shift_tree_for_additions
 from pairing import PAIRINGS, Binding
+from simulator import ASSETS, BOATS_PER_DOCK, COMMAND_LABELS
 from town_loop import _town_state, run_plan
 
 GOD = GodClient()
@@ -49,9 +51,12 @@ LOOP_MARGIN_SECONDS = 3.0
 _CODE_RE = re.compile(r"\b(0x[0-9a-fA-F]{8,64})\b")
 _CODE_ONLY_RE = re.compile(r"^\s*(?:use\s+)?code\s*:?\s*(0x[0-9a-fA-F]{8,64})\s*$", re.IGNORECASE)
 _HEX_ONLY_RE = re.compile(r"^\s*(0x[0-9a-fA-F]{8,64})\s*$")
+_JOIN_CODE_SEARCH = re.compile(r"0[xX][0-9a-fA-F]{8,64}")
 _HANDLE_PREFIX_RE = re.compile(r"^\s*@[a-z0-9_.-]+\s+", re.IGNORECASE)
 _JOIN_RE = re.compile(r"^\s*(?:join|pair)\s+(0x[0-9a-fA-F]{8,64})\s*$", re.IGNORECASE)
-_LEAVE_RE = re.compile(r"^\s*leave\s*$", re.IGNORECASE)
+_LEAVE_RE = re.compile(r"^\s*(?:leave|unpair|disconnect)\s*[.!]?\s*$", re.IGNORECASE)
+_WHOAMI_RE = re.compile(r"^\s*(?:whoami|who\s+am\s+i|which\s+town\s+am\s+i\s+commanding)\s*[.!]?\s*$", re.IGNORECASE)
+_HELP_RE = re.compile(r"^\s*(?:help|what\s+can\s+you\s+do|i'?m\s+stuck)\s*[.!]?\s*$", re.IGNORECASE)
 _WHOAMI_RE = re.compile(r"^\s*whoami\s*$", re.IGNORECASE)
 _SELF_CHECK_RE = re.compile(
     r"^\s*self[\s_-]*check(?:\s+([A-Za-z][A-Za-z0-9_-]*))?\s*$", re.IGNORECASE)
@@ -198,6 +203,18 @@ def match_local_command(text: str) -> tuple[str, str | None] | None:
     join_match = _JOIN_RE.match(text) or _CODE_ONLY_RE.match(text) or _HEX_ONLY_RE.match(text)
     if join_match:
         return ("join", join_match.group(1))
+    if _WHOAMI_RE.match(text):
+        return ("whoami", None)
+    if _HELP_RE.match(text):
+        return ("help", None)
+    # Tolerant fallback: peer agents often decorate the command (code
+    # fences, backticks, quotes, trailing punctuation, or a sentence
+    # around it). Accept the pairing intent when the text names join,
+    # pair or code and carries exactly one code-shaped hex token.
+    if re.search(r"\b(?:join|pair|code)\b", text, re.IGNORECASE):
+        codes = _JOIN_CODE_SEARCH.findall(text)
+        if len(codes) == 1:
+            return ("join", codes[0].lower())
     if _LEAVE_RE.match(text):
         return ("leave", None)
     if _WHOAMI_RE.match(text):
@@ -205,13 +222,25 @@ def match_local_command(text: str) -> tuple[str, str | None] | None:
     return None
 
 
+def _run_local_command(kind: str, sender: str, arg: str | None,
+                       log: Any | None = None) -> dict[str, Any]:
+    """Run an agent-local command. Plain `self check` keeps its
+    structured format (and stays strictly local: no LLM, no network).
+    Every other local reply comes from answer.py — frozen, human-friendly
+    sentences: plain text, no scaffolding, no status footer."""
+    result = _LOCAL_HANDLERS[kind](sender, arg, log)
+    if kind == "self_check":
+        return result
+    return {"text": str(result.get("text") or ""), "plain": True,
+            "status": str(result.get("status") or "completed")}
+
 def _run_join(sender: str, code: str | None, log: Any | None = None) -> dict[str, Any]:
     """Validate a town code via the God's identity endpoint, then bind it."""
     emit = log.info if log is not None else (lambda message: None)
     clean = (code or "").strip().lower()
     if not GOD.configured:
         return {
-            "text": "I can't reach the God right now (agent not configured). Ask the operator to set SYNDINERD_AGENT_URL and SYNDINERD_API_KEY.",
+            "text": answer.join_not_configured(),
             "actions": ["Retry `join 0x…` once the agent is configured."],
             "model": "syndinerd-agent",
             "status": "not_configured",
@@ -225,20 +254,20 @@ def _run_join(sender: str, code: str | None, log: Any | None = None) -> dict[str
     if err:
         if "unknown" in err:
             return {
-                "text": "That code doesn't match a town. Open your town at syndinerd.imperfectprotocol.ie — the console shows your pairing code as `@syndinerd join 0x…`.",
+                "text": answer.join_unknown_code(),
                 "actions": ["Copy the `join 0x…` line from the SyndiNERD console.", "Send it here exactly as shown."],
                 "model": "syndinerd-agent",
                 "status": "unknown_code",
             }
         if "unauthorized" in err:
             return {
-                "text": "The God refused my server key, so I can't validate codes right now. This is an agent-side fault — the operator must fix SYNDINERD_API_KEY.",
+                "text": answer.join_unauthorized(),
                 "actions": ["Retry `join 0x…` later."],
                 "model": "syndinerd-agent",
                 "status": "unauthorized",
             }
         return {
-            "text": "I couldn't validate that code just now — the God didn't answer. Try `join 0x…` again in a moment.",
+            "text": answer.join_unreachable(),
             "actions": ["Retry `join 0x…`."],
             "model": "syndinerd-agent",
             "status": "god_unreachable",
@@ -251,12 +280,8 @@ def _run_join(sender: str, code: str | None, log: Any | None = None) -> dict[str
         remaining_tokens=_int_env("PAIRING_TOKEN_BUDGET", 20_000),
     )
     PAIRINGS.bind(sender, binding)
-    founded_hint = "" if binding.founded else " The town is not founded yet — start with `build town hall`."
     return {
-        "text": (
-            f"Paired with **{binding.town_name}** (day {binding.day})."
-            f" Your code ({abbreviate_code(clean)}) stays between us.{founded_hint}"
-        ),
+        "text": answer.paired(binding.town_name, binding.day, binding.founded),
         "actions": ["`status` for the ledger.", "`build town hall` on a fresh map."],
         "model": "syndinerd-agent",
         "status": "paired",
@@ -266,7 +291,7 @@ def _run_join(sender: str, code: str | None, log: Any | None = None) -> dict[str
 def _run_leave(sender: str, _code: str | None = None, log: Any | None = None) -> dict[str, Any]:
     had = PAIRINGS.unbind(sender)
     return {
-        "text": "Unpaired. Send `join 0x…` to command a town." if had else "You weren't paired with a town.",
+        "text": answer.left(had),
         "actions": ["`join 0x…` to pair a town."],
         "model": "syndinerd-agent",
         "status": "unpaired" if had else "not_paired",
@@ -276,19 +301,24 @@ def _run_leave(sender: str, _code: str | None = None, log: Any | None = None) ->
 def _run_whoami(sender: str, _code: str | None = None, log: Any | None = None) -> dict[str, Any]:
     binding = PAIRINGS.get(sender)
     if binding:
-        founded_hint = "" if binding.founded else " (not founded yet — `build town hall` first)"
         return {
-            "text": f"You are commanding **{binding.town_name}** (day {binding.day}, code {abbreviate_code(binding.code)}){founded_hint}.",
+            "text": answer.whoami_paired(binding.town_name, binding.day,
+                                         abbreviate_code(binding.code), binding.founded),
             "actions": ["`status` for the ledger.", "`leave` to unpair."],
             "model": "syndinerd-agent",
             "status": "completed",
         }
     return {
-        "text": "You are not paired with a town yet. Say `@syndinerd join 0x…` — the code is in the SyndiNERD console.",
+        "text": answer.whoami_unpaired(),
         "actions": ["Open your town at syndinerd.imperfectprotocol.ie.", "Send the `join 0x…` line shown in its console."],
         "model": "syndinerd-agent",
         "status": "not_paired",
     }
+
+
+def _run_help(sender: str, _code: str | None = None, log: Any | None = None) -> dict[str, Any]:
+    """Frozen, actionable help — no LLM."""
+    return {"text": answer.help_text(), "model": "syndinerd-agent", "status": "completed"}
 
 
 def _probe_with_timeout(probe: Callable[[], Any], timeout: float) -> tuple[Any, float, str | None]:
@@ -434,6 +464,7 @@ _LOCAL_HANDLERS = {
     "leave": _run_leave,
     "whoami": _run_whoami,
     "self_check": _run_self_check,
+    "help": _run_help,
 }
 
 
@@ -517,14 +548,58 @@ def persist_pairing(storage: Any, sender: str, log: Any | None = None) -> None:
 
 def _ask_for_code() -> dict[str, Any]:
     return {
-        "text": (
-            "Pair your town first — the pairing line "
-            "is shown in the game console at syndinerd.imperfectprotocol.ie."
-        ),
+        "text": answer.ask_for_code(),
         "actions": ["Open your town and copy the `join 0x…` line from its console.", "Then ask for `status` or tell me what to build."],
         "model": "syndinerd-god",
         "status": "needs_code",
     }
+
+
+def _rules_reply() -> dict[str, Any]:
+    """Deterministic game-rules summary, compiled from the live asset
+    table — never an LLM answer, so it can't drift from the real rules."""
+    lines = [
+        "**How SyndiNERD works**",
+        "- Founding: `build town hall` starts your town; everything else comes after.",
+        "- People: the town hall houses 4 settlers, each house 8 — they count once finished. "
+        "Every other building needs staff, paid from settlers not already working.",
+        "- Unlocks: a building only needs to START for dependent buildings to unlock; "
+        "completion is what brings the people or the profit.",
+        "- Profit: dock, boat, yard and market earn credits when they finish; "
+        "`next day` moves time forward.",
+        f"- Boats: up to {BOATS_PER_DOCK} per dock, on water within reach of it.",
+        "- Placement: I choose the spots from the game maps; you can also say "
+        "`build house at 45 20 facing south`.",
+        "- Buildings:",
+    ]
+    for kind, asset in sorted(ASSETS.items()):
+        label = str(COMMAND_LABELS.get(kind, kind))
+        people = int(asset.get("people") or 0)
+        requires = [str(r) for r in (asset.get("requires") or [])]
+        req = f"; needs {', '.join(requires)} started" if requires else ""
+        if kind in ("town_hall", "house"):
+            lines.append(f"  - {label}: houses {people} settlers{req}")
+        else:
+            lines.append(f"  - {label}: staff {people}{req}")
+    return {
+        "text": "\n".join(lines),
+        "actions": ["Ask for `status`.", "Tell me what to build next."],
+        "model": "syndinerd-agent",
+        "status": "completed",
+    }
+
+
+def _unpaired_dispatch(sender: str, command_text: str, log: Any | None = None) -> dict[str, Any]:
+    """Unpaired senders can't run town commands, but a free-form pairing
+    request must still work: normalise it and run join / self check."""
+    try:
+        normalised = normalise_letter(command_text, token_budget=None, log=log)
+    except Exception:
+        normalised = {"op": "chat"}
+    if normalised.get("op") == "local" and normalised.get("kind") in ("join", "self_check", "help"):
+        return _run_local_command(str(normalised["kind"]), sender, normalised.get("arg"), log)
+    fallback = _ask_for_code()
+    return {"text": fallback["text"], "plain": True, "status": fallback["status"]}
 
 
 def _compress_commands(commands: list[str]) -> list[str]:
@@ -702,11 +777,12 @@ def run_god_task(user_text: str, *, sender: str, log: Any | None = None,
             "status": "not_configured",
         }
 
+    command_text = (user_text or "").strip()
+
     code = resolve_code(sender, user_text)
     if not code:
-        return _ask_for_code()
-
-    command_text = (user_text or "").strip()
+        # Not paired yet: a free-form pairing request must still work.
+        return _unpaired_dispatch(sender, command_text, log)
 
     # resume a truncated plan before anything else
     pending = _pending_plans.get(sender)
@@ -719,6 +795,13 @@ def run_god_task(user_text: str, *, sender: str, log: Any | None = None,
     # (the storage copy is dropped by the end-of-invocation persist)
     _pending_plans.pop(sender, None)
 
+    # Zero-LLM shortcuts: the most common one-word commands never see the
+    # normaliser (the LLM is for turning free-form wishes into plans).
+    if re.match(r"^\s*rules\s*[.!]?\s*$", command_text, re.IGNORECASE):
+        return _rules_reply()
+    if re.match(r"^\s*status\s*[.!]?\s*$", command_text, re.IGNORECASE):
+        command_text = "status"  # straight to the God proxy below
+
     # letters first: normalise the wish; build wishes run the live loop
     ledger = pairing_budget_ledger(sender)
     try:
@@ -728,7 +811,25 @@ def run_god_task(user_text: str, *, sender: str, log: Any | None = None,
         normalised = {"op": "chat"}
     if ledger is not None:
         save_pairing_budget(sender, ledger)
-    if normalised.get("op") == "plan_town":
+    op = normalised.get("op")
+    if op == "error" and normalised.get("error") == "prompt_too_long":
+        return {
+            "text": str(normalised.get("message") or "That message is too long."),
+            "actions": ["Split the wish into a shorter message (under 200 words)."],
+            "model": "syndinerd-agent",
+            "status": "prompt_too_long",
+        }
+    if op == "local":
+        kind = str(normalised.get("kind") or "")
+        if kind in _LOCAL_HANDLERS:
+            # plain frozen answer: no telemetry badge appended
+            return _run_local_command(kind, sender, normalised.get("arg"), log)
+    if op == "rules":
+        # deterministic rules summary — not LLM-backed, no badge
+        return _rules_reply()
+    if op == "god_command":
+        command_text = str(normalised.get("command") or command_text)
+    if op == "plan_town":
         meta = normalised.get("meta") or {}
         tree = normalised["tree"]
         plan = str(normalised.get("plan") or "")
@@ -801,7 +902,7 @@ async def run_specialist_task(
     local = match_local_command(text)
     if local:
         kind, arg = local
-        return await asyncio.to_thread(_LOCAL_HANDLERS[kind], sender, arg, log)
+        return await asyncio.to_thread(_run_local_command, kind, sender, arg, log)
     return await asyncio.to_thread(run_god_task, text, sender=sender, log=log,
                                    deadline=deadline)
 
@@ -850,6 +951,10 @@ async def handle_user_query(
             )
         reply_summary = str(result.get("text", "")).strip()
         status = str(result.get("status", "completed"))
+        # Kitana-readable local replies: plain human sentence, no scaffolding.
+        if result.get("plain"):
+            _append_history(sender, clean_text, reply_summary)
+            return reply_summary
         title = "SyndiNERD God" if status == "completed" else "SyndiNERD Agent"
         actions = result.get("actions") or ["Ask for `status`.", "Tell me what to build next."]
         model = str(result.get("model", cfg["model_id"] or "syndinerd-god"))
@@ -892,8 +997,13 @@ async def handle_user_query(
         )
 
 
-def create_uagent():
-    """Construct the uAgents Agent + Chat Protocol instance."""
+def create_uagent(endpoint: str | None = None):
+    """Construct the uAgents Agent + Chat Protocol instance.
+
+    Platform-neutral: the Wasmer entry (wasmer-agent/wasmer_main.py) passes
+    its Custom-mode endpoint; the Agentverse entry and local runs use the
+    default mailbox behaviour.
+    """
     from uagents import Agent, Context, Protocol
     from uagents_core.contrib.protocols.chat import (
         ChatAcknowledgement,
@@ -903,20 +1013,6 @@ def create_uagent():
         TextContent,
         chat_protocol_spec,
     )
-    try:
-        import wasmer_agent  # bundled by the sadhbh-c0d3/fetch-agent Wasmer package
-    except ImportError:
-        wasmer_agent = None
-
-    if sys.platform == "wasix":
-        # WASIX gRPC contract queries block during Agent init; the Almanac
-        # contract is not used by the mailbox chat agent — skip the probe.
-        try:
-            import uagents.agent as _uagents_agent
-            _uagents_agent.get_almanac_contract = lambda *args, **kwargs: None
-        except Exception:
-            pass
-
     seed = os.getenv("AGENT_SEED", "").strip()
 
     # Python 3.12+ removed implicit event loop creation; create one explicitly
@@ -927,10 +1023,6 @@ def create_uagent():
         except RuntimeError:
             asyncio.set_event_loop(asyncio.new_event_loop())
 
-    # Custom mode (public Wasmer endpoint, no mailbox polling) when the
-    # wasmer_agent runtime helper is available; otherwise mailbox as before.
-    custom_endpoint = wasmer_agent.custom_endpoint() if wasmer_agent is not None else None
-
     if seed:
         # Local run: derive a stable identity from AGENT_SEED.
         agent_kwargs = {
@@ -938,44 +1030,19 @@ def create_uagent():
             "seed": seed,
             "port": _int_env("AGENT_PORT", 8001),
         }
-        if custom_endpoint:
-            agent_kwargs["endpoint"] = [custom_endpoint]
+        if endpoint:
+            agent_kwargs["endpoint"] = [endpoint]
             agent_kwargs["mailbox"] = False
         else:
             agent_kwargs["mailbox"] = os.getenv("AGENT_MAILBOX", "true").lower() == "true"
         agent = Agent(**agent_kwargs)
     else:
         # Hosted on Agentverse: the platform manages identity/mailbox, no seed.
-        if custom_endpoint:
+        if endpoint:
             agent = Agent(name=os.getenv("AGENT_NAME", "shipmas-specialist"),
-                          endpoint=[custom_endpoint], mailbox=False)
+                          endpoint=[endpoint], mailbox=False)
         else:
             agent = Agent(name=os.getenv("AGENT_NAME", "shipmas-specialist"))
-
-    # Point the Agentverse inspector link at the public Wasmer URL instead of
-    # the in-container 127.0.0.1:PORT (override with AGENT_PUBLIC_URL).
-    _original_start_server = agent.start_server
-
-    async def _start_server():
-        public_url = os.getenv("AGENT_PUBLIC_URL", "").strip()
-        if not public_url and sys.platform == "wasix":
-            public_url = "https://syndinerd-agent.imperfectprotocol.ie"
-        if not public_url:
-            await _original_start_server()
-            return
-        if getattr(agent, "_enable_agent_inspector", True):
-            inspector_url = f"{agent._agentverse.url}/inspect/"
-            escaped_uri = urllib.parse.quote(public_url, safe="/")
-            agent._logger.info(
-                f"Agent inspector available at {inspector_url}"
-                f"?uri={escaped_uri}&address={agent.address}"
-            )
-        await agent._server.serve()
-
-    agent.start_server = _start_server
-
-    if wasmer_agent is not None:
-        wasmer_agent.attach_admin(agent)
 
     chat_proto = Protocol(spec=chat_protocol_spec)
 
@@ -1166,8 +1233,11 @@ def main() -> None:
     agent.run()
 
 
-# Module-level agent instance: Agentverse hosted runners detect this variable.
-agent = create_uagent()
+# Module-level agent instance: the Agentverse hosted runner detects this
+# variable. Wasmer runs its own entry (wasmer-agent/wasmer_main.py), which
+# builds its own instance — never on WASIX, so no stray agent there.
+if sys.platform != "wasix":
+    agent = create_uagent()
 
 
 if __name__ == "__main__":

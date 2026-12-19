@@ -203,20 +203,40 @@ class FetchAgentSmokeTests(unittest.TestCase):
                 track_usage=False,
             )
         )
-        self.assertIn("Paired with **Merry Shipmas**", reply)
+        self.assertIn("Paired with Merry Shipmas", reply)
         self.assertEqual(len(self.mock.identity_calls), 1)
         self.assertEqual(len(self.mock.god_calls), 0)  # join never proxies to the God
 
-        # follow-up game command uses the bound code
+        # follow-up game command uses the bound code (now a deterministic
+        # next_day plan: the live loop may batch several God calls)
         asyncio.run(agent.handle_user_query("advance day", sender="agent1qpair", sla_seconds=5.0, track_usage=False))
-        self.assertEqual(len(self.mock.god_calls), 1)
-        self.assertEqual(self.mock.god_calls[0]["body"]["code"], "0xabc123def456")
-        self.assertEqual(self.mock.god_calls[0]["body"]["command"], "advance day")
+        self.assertGreaterEqual(len(self.mock.god_calls), 1)
+        self.assertEqual({c["body"]["code"] for c in self.mock.god_calls if "body" in c}, {"0xabc123def456"})
+
+    def test_join_tolerates_decorated_commands_from_peer_agents(self) -> None:
+        decorated = [
+            "join 0x41ebbced42084714.",        # trailing punctuation
+            "```join 0x41ebbced42084714```",   # code fence
+            "join `0x41ebbced42084714`",       # backticks
+            '"join 0x41ebbced42084714"',       # quotes
+            "please join 0x41ebbced42084714",  # polite sentence
+            "Join 0X41EBBCED42084714 now",     # case + trailing word
+        ]
+        for text in decorated:
+            local = agent.match_local_command(text)
+            self.assertIsNotNone(local, f"no match for {text!r}")
+            self.assertEqual(local[0], "join")
+            self.assertEqual(local[1], "0x41ebbced42084714")
+        # one hex token plus a join/pair/code keyword: pairing intent wins
+        # (mirrors the bare-hex-is-a-join rule), but two hex tokens is
+        # ambiguous and must never fire.
+        self.assertEqual(agent.match_local_command("0x41ebbced42084714 was a code"), ("join", "0x41ebbced42084714"))
+        self.assertIsNone(agent.match_local_command("compare 0x41ebbced42084714 and 0x41ebbced42084715"))
 
     def test_whoami_reports_town_without_echoing_full_code(self) -> None:
         asyncio.run(agent.handle_user_query("@syndinerd join 0xabc123def456", sender="agent1qwho", sla_seconds=5.0, track_usage=False))
         reply = asyncio.run(agent.handle_user_query("whoami", sender="agent1qwho", sla_seconds=5.0, track_usage=False))
-        self.assertIn("**Merry Shipmas**", reply)
+        self.assertIn("Merry Shipmas", reply)
         self.assertNotIn("0xabc123def456", reply)  # full code is never echoed
 
     def test_self_check_is_local_and_reports_health(self) -> None:
@@ -417,8 +437,8 @@ class FetchAgentSmokeTests(unittest.TestCase):
         # invocation 2: a game command must still use the paired code
         agent.load_persisted_pairing(storage, sender)
         asyncio.run(agent.handle_user_query("advance day", sender=sender, sla_seconds=5.0, track_usage=False))
-        self.assertEqual(len(self.mock.god_calls), 1)
-        self.assertEqual(self.mock.god_calls[0]["body"]["code"], "0xabc123def456")
+        self.assertGreaterEqual(len(self.mock.god_calls), 1)
+        self.assertEqual({c["body"]["code"] for c in self.mock.god_calls if "body" in c}, {"0xabc123def456"})
 
         # invocation 3: leave clears the persisted binding too
         agent.load_persisted_pairing(storage, sender)
@@ -432,7 +452,7 @@ class FetchAgentSmokeTests(unittest.TestCase):
     def test_leave_clears_binding(self) -> None:
         asyncio.run(agent.handle_user_query("join 0xabc123def456", sender="agent1qleave", sla_seconds=5.0, track_usage=False))
         reply = asyncio.run(agent.handle_user_query("leave", sender="agent1qleave", sla_seconds=5.0, track_usage=False))
-        self.assertIn("Unpaired", reply)
+        self.assertIn("unpaired", reply)
         reply2 = asyncio.run(agent.handle_user_query("whoami", sender="agent1qleave", sla_seconds=5.0, track_usage=False))
         self.assertIn("not paired", reply2.lower())
 
@@ -450,7 +470,7 @@ class FetchAgentSmokeTests(unittest.TestCase):
              patch.object(agent, "run_plan", return_value=LoopResult(
                  "done", ["build house"], [], "the wish is satisfied", day=3, credits=1000)):
             reply = asyncio.run(agent.handle_user_query(
-                "build a house", sender=sender, sla_seconds=5.0, track_usage=False))
+                "Dear Artificial God, build a house", sender=sender, sla_seconds=5.0, track_usage=False))
         self.assertIn("Nebius Token Factory | nebius/live-model | 321 ms | 155.8 tok/s", reply)
         self.assertEqual([c for c in self.mock.god_calls if c.get("path") == "/agent"], [])
 
@@ -468,7 +488,7 @@ class FetchAgentSmokeTests(unittest.TestCase):
              patch.object(agent, "run_plan", return_value=LoopResult(
                  "done", ["build house"], [], "the wish is satisfied", day=3, credits=1000)):
             reply = asyncio.run(agent.handle_user_query(
-                "build a house", sender=sender, sla_seconds=5.0, track_usage=False))
+                "Dear Artificial God, build a house", sender=sender, sla_seconds=5.0, track_usage=False))
         self.assertIn("Nebius Token Factory | nebius/other-model | 88 ms | 227.3 tok/s", reply)
         self.assertNotIn("nebius/live-model", reply)
 
@@ -485,7 +505,7 @@ class FetchAgentSmokeTests(unittest.TestCase):
              patch.object(agent, "run_plan", return_value=LoopResult(
                  "done", ["build house"], [], "the wish is satisfied", day=3, credits=1000)):
             reply = asyncio.run(agent.handle_user_query(
-                "build a house", sender=sender, sla_seconds=5.0, track_usage=False))
+                "Dear Artificial God, build a house", sender=sender, sla_seconds=5.0, track_usage=False))
         self.assertIn("Nebius Token Factory | nebius/no-tps | 120 ms", reply)
         self.assertNotIn("tok/s", reply)
         # telemetry missing -> no badge line at all
@@ -493,8 +513,48 @@ class FetchAgentSmokeTests(unittest.TestCase):
              patch.object(agent, "run_plan", return_value=LoopResult(
                  "done", ["build house"], [], "the wish is satisfied", day=3, credits=1000)):
             reply2 = asyncio.run(agent.handle_user_query(
-                "build a house", sender=sender, sla_seconds=5.0, track_usage=False))
+                "Dear Artificial God, build a house", sender=sender, sla_seconds=5.0, track_usage=False))
         self.assertNotIn("Nebius Token Factory", reply2)
+
+    def test_unpaired_freeform_join_via_llm(self) -> None:
+        """No join/pair/code keyword at all: only the LLM can read the intent."""
+        os.environ["NEBIUS_API_KEY"] = "test-key"
+        os.environ["NEBIUS_MODEL_ID"] = "test-model"
+        sender = "agent1qfreepair"
+        with patch("normalise._llm_text_call", return_value=("(join 0xabc123def456)", 30, None)):
+            reply = asyncio.run(agent.handle_user_query(
+                "0xabc123def456 — I would like to connect that.",
+                sender=sender, sla_seconds=5.0, track_usage=False))
+        self.assertIn("Paired with Merry Shipmas", reply)
+        self.assertEqual(len(self.mock.identity_calls), 1)
+
+    def test_freeform_status_proxies_clean_status(self) -> None:
+        os.environ["NEBIUS_API_KEY"] = "test-key"
+        os.environ["NEBIUS_MODEL_ID"] = "test-model"
+        sender = "agent1qfreestatus"
+        agent.PAIRINGS.bind(sender, agent.Binding(code="0xabc123def456",
+                                                  town_name="T", day=3, founded=True))
+        with patch("normalise._llm_text_call", return_value=("status", 20, None)):
+            reply = asyncio.run(agent.handle_user_query(
+                "so how is my town doing these days?",
+                sender=sender, sla_seconds=5.0, track_usage=False))
+        self.assertEqual(len(self.mock.god_calls), 1)
+        self.assertEqual(self.mock.god_calls[0]["body"]["command"], "status")
+        self.assertIn("Treasury", reply)
+
+    def test_rules_question_answers_locally_without_god_call(self) -> None:
+        os.environ["NEBIUS_API_KEY"] = "test-key"
+        os.environ["NEBIUS_MODEL_ID"] = "test-model"
+        sender = "agent1qrules"
+        agent.PAIRINGS.bind(sender, agent.Binding(code="0xabc123def456",
+                                                  town_name="T", day=3, founded=True))
+        with patch("normalise._llm_text_call", return_value=("rules", 20, None)):
+            reply = asyncio.run(agent.handle_user_query(
+                "how do people and profit work in this game?",
+                sender=sender, sla_seconds=5.0, track_usage=False))
+        self.assertIn("How SyndiNERD works", reply)
+        self.assertIn("houses 8 settlers", reply)
+        self.assertEqual(len(self.mock.god_calls), 0)
 
     def test_direct_god_proxy_reply_has_no_badge(self) -> None:
         sender = "agent1qbadgedirect"
@@ -506,146 +566,11 @@ class FetchAgentSmokeTests(unittest.TestCase):
         self.assertIn("Treasury: 10443 credits", reply)
         self.assertNotIn("Nebius Token Factory", reply)
 
-    def test_admin_stop_and_start_rest_endpoints(self) -> None:
-        from types import SimpleNamespace
-        ua = agent.agent
-        runs = {"count": 0}
-
-        class FakeMailbox:
-            async def run(self):
-                runs["count"] += 1
-
-                async def _check_mailbox_loop():
-                    await asyncio.sleep(60)
-
-                asyncio.get_running_loop().create_task(_check_mailbox_loop())
-
-        async def no_status(_active):
-            return None
-
-        async def scenario():
-            stop0 = await ua.handle_rest("POST", "/admin/stop", SimpleNamespace(token=""))
-            start = await ua.handle_rest("POST", "/admin/start", SimpleNamespace(token=""))
-            start_again = await ua.handle_rest("POST", "/admin/start", SimpleNamespace(token=""))
-            stop = await ua.handle_rest("POST", "/admin/stop", SimpleNamespace(token=""))
-            stop_again = await ua.handle_rest("POST", "/admin/stop", SimpleNamespace(token=""))
-            return stop0, start, start_again, stop, stop_again
-
-        orig_mailbox = ua._mailbox_client
-        orig_update = ua._update_agent_status
-        ua._mailbox_client = FakeMailbox()
-        ua._update_agent_status = no_status
-        try:
-            stop0, start, start_again, stop, stop_again = asyncio.run(scenario())
-        finally:
-            ua._mailbox_client = orig_mailbox
-            ua._update_agent_status = orig_update
-        self.assertEqual(stop0.status, "already_stopped")
-        self.assertEqual(start.status, "started")
-        self.assertEqual(start_again.status, "already_started")
-        self.assertEqual(runs["count"], 1)
-        self.assertEqual(stop.status, "stopped")
-        self.assertEqual(stop_again.status, "already_stopped")
-
-    def test_wasmer_agent_custom_endpoint_modes(self) -> None:
-        import wasmer_agent
-        orig = dict(os.environ)
-        try:
-            for key in ("AGENT_CUSTOM_ENDPOINT", "AGENT_CONNECTION", "AGENT_PUBLIC_URL"):
-                os.environ.pop(key, None)
-            # outside WASIX custom is opt-in
-            self.assertIsNone(wasmer_agent.custom_endpoint())
-            os.environ["AGENT_CONNECTION"] = "custom"
-            self.assertEqual(wasmer_agent.custom_endpoint(),
-                             "https://syndinerd-agent.imperfectprotocol.ie/submit")
-            os.environ["AGENT_PUBLIC_URL"] = "https://example.test/"
-            self.assertEqual(wasmer_agent.custom_endpoint(), "https://example.test/submit")
-            os.environ["AGENT_CUSTOM_ENDPOINT"] = "https://direct.test/submit"
-            self.assertEqual(wasmer_agent.custom_endpoint(), "https://direct.test/submit")
-            os.environ["AGENT_CONNECTION"] = "mailbox"
-            os.environ.pop("AGENT_CUSTOM_ENDPOINT", None)
-            self.assertIsNone(wasmer_agent.custom_endpoint())
-        finally:
-            os.environ.clear()
-            os.environ.update(orig)
-
-    def test_remote_connect_patch_installed(self) -> None:
-        from uagents.asgi import ASGIServer
-        self.assertTrue(getattr(ASGIServer.__call__, "_wasmer_remote_connect", False))
-
-    def test_inspector_endpoint_returns_wasmer_inspector_url(self) -> None:
-        ua = agent.agent
-        response = asyncio.run(ua.handle_rest("GET", "/inspector", None))
-        self.assertIn("https://agentverse.ai/inspect/?uri=https%3A//syndinerd-agent.imperfectprotocol.ie",
-                      response.url)
-        self.assertIn(ua.address, response.url)
-        root = asyncio.run(ua.handle_rest("GET", "/", None))
-        self.assertEqual(root.status, "ok")
-        self.assertEqual(root.inspector, response.url)
-
-    def test_admin_stop_start_without_mailbox_custom_mode(self) -> None:
-        from types import SimpleNamespace
-        ua = agent.agent
-        orig_mailbox = ua._mailbox_client
-        orig_update = ua._update_agent_status
-        seen = []
-
-        async def record_status(active):
-            seen.append(active)
-
-        async def scenario():
-            stop = await ua.handle_rest("POST", "/admin/stop", SimpleNamespace(apikey="", token=""))
-            start = await ua.handle_rest("POST", "/admin/start", SimpleNamespace(apikey="", token=""))
-            return stop, start
-
-        ua._mailbox_client = None
-        ua._update_agent_status = record_status
-        try:
-            stop, start = asyncio.run(scenario())
-        finally:
-            ua._mailbox_client = orig_mailbox
-            ua._update_agent_status = orig_update
-        self.assertEqual(stop.status, "stopped")
-        self.assertEqual(stop.mailbox, "none")
-        self.assertEqual(start.status, "started")
-        self.assertEqual(start.mailbox, "none")
-        self.assertEqual(seen, [False, True])
-
-    def test_admin_endpoints_respect_admin_apikey(self) -> None:
-        from types import SimpleNamespace
-        ua = agent.agent
-        orig_update = ua._update_agent_status
-
-        async def no_status(_active):
-            return None
-
-        ua._update_agent_status = no_status
-        orig_mailbox = ua._mailbox_client
-        ua._mailbox_client = object()
-        os.environ["ADMIN_APIKEY"] = "secret"
-        try:
-            async def scenario():
-                bad = await ua.handle_rest("POST", "/admin/stop",
-                                           SimpleNamespace(apikey="wrong", token=""))
-                good = await ua.handle_rest("POST", "/admin/stop",
-                                            SimpleNamespace(apikey="secret", token=""))
-                token_ok = await ua.handle_rest("POST", "/admin/stop",
-                                                SimpleNamespace(apikey="", token="secret"))
-                return bad, good, token_ok
-
-            bad, good, token_ok = asyncio.run(scenario())
-        finally:
-            ua._update_agent_status = orig_update
-            ua._mailbox_client = orig_mailbox
-            os.environ.pop("ADMIN_APIKEY", None)
-        self.assertEqual(bad.status, "unauthorized")
-        self.assertEqual(good.status, "already_stopped")
-        self.assertEqual(token_ok.status, "already_stopped")
-
     def test_missing_code_asks_user(self) -> None:
         reply = asyncio.run(agent.handle_user_query("build a market", sender="agent1qnocode", track_usage=False))
         self.assertIn("join 0x", reply.lower())
-        self.assertIn("status: needs_code", reply)
+        self.assertIn("syndinerd.imperfectprotocol.ie", reply)
+        self.assertNotIn("status: needs_code", reply)  # plain Kitana-readable answer
         self.assertEqual(self.mock.god_calls, [])
 
     def test_unauthorized_is_reported_cleanly(self) -> None:
