@@ -875,6 +875,7 @@ prompt coverage.
   `answer.py` (imported by `agent.py`); committed `6b57a4f`. Built `dist/`
   and `wasmer-bundle/`. Wasmer app `0.1.15` deployed and verified: GET /
   `status: ok`, `/agent_info` custom `/submit`, logs show `wasmer_main.py`
-  inspector URL startup. Agentverse deploy blocked: `avctl` auth expired
-  (`avctl auth login` is interactive — waiting on user).
+  inspector URL startup. Agentverse deployed after `avctl auth login`:
+  `avctl hosting deploy -y` uploaded `answer.py` + `normalise.py` and
+  restarted agent `agent1qwuqrps8u49t6asess27zhwjq8qeashlu3zz7zye9jq6yj936qxsz03pgqn`.
 
