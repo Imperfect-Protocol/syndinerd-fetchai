@@ -196,6 +196,100 @@ class NormaliseLetterTests(unittest.TestCase):
         os.environ.pop("NEBIUS_API_KEY", None)
         os.environ.pop("NEBIUS_MODEL_ID", None)
 
+    def test_llm_special_forms_route_as_ops(self) -> None:
+        cases = [
+            ("(join 0x41ebbced42084714)",
+             {"op": "local", "kind": "join", "arg": "0x41ebbced42084714"}),
+            ("self_check", {"op": "local", "kind": "self_check", "arg": None}),
+            ("whoami", {"op": "local", "kind": "whoami", "arg": None}),
+            ("leave", {"op": "local", "kind": "leave", "arg": None}),
+            ("status", {"op": "god_command", "command": "status"}),
+            ("rules", {"op": "rules"}),
+        ]
+        for expression, expected in cases:
+            with patch("normalise._llm_text_call", return_value=(expression, 10, None)):
+                req = normalise.normalise_letter("whatever free-form message")
+            self.assertEqual(req["op"], expected["op"], expression)
+            self.assertEqual(req.get("kind") or req.get("command"),
+                             expected.get("kind") or expected.get("command"))
+            if "arg" in expected:
+                self.assertEqual(req.get("arg"), expected["arg"])
+
+    def test_deterministic_quick_plan_needs_no_llm(self) -> None:
+        """Simple wishes parse with ZERO LLM tokens; only free-form falls back."""
+        os.environ.pop("NEBIUS_API_KEY", None)
+        os.environ.pop("NEBIUS_MODEL_ID", None)
+        os.environ.pop("OPENAI_API_KEY", None)
+        cases = [
+            ("build a house", "build_house"),
+            ("build 3 houses and a dock", "((build_house times 3) and build_dock)"),
+            ("ten houses, then a market", "((build_house times 10) then build_market)"),
+            ("please build me 2 boats", "(build_fishboat times 2)"),
+            ("build town hall", "build_town_hall"),
+            ("Please, build a grain farm, a factory and a shopping mall.",
+             "(build_farm and build_factory and build_shopping_mall)"),
+            ("in total 10 houses and a church",
+             "((build_house times 10) and build_church)"),
+            ("next day", "next_day"),
+            ("advance 3 days", "(next_day times 3)"),
+            ("advance 5 days", "(next_day times 5)"),
+            ("next 5 days", "(next_day times 5)"),
+            ("next five days", "(next_day times 5)"),
+            ("move 5 days forward", "(next_day times 5)"),
+            ("move forward 5 days", "(next_day times 5)"),
+            ("move three days forward", "(next_day times 3)"),
+            ("progress 5 days", "(next_day times 5)"),
+            ("skip a day", "next_day"),
+            ("wait 2 days", "(next_day times 2)"),
+            ("advance day", "next_day"),
+        ]
+        with patch("normalise._llm_text_call", side_effect=AssertionError("LLM must not be called")):
+            for message, expected in cases:
+                req = normalise.normalise_letter(message)
+                self.assertEqual(req["op"], "plan_town", message)
+                self.assertEqual(req["plan"], expected, message)
+                self.assertEqual(req["meta"]["parser"], "deterministic", message)
+                self.assertEqual(req["meta"]["intent"],
+                                 "total" if "in total" in message.lower() else "add")
+
+    def test_day_advance_quick_parser_negatives_fall_back(self) -> None:
+        """Ambiguous day/mixed phrasings stay conservative and fall through."""
+        os.environ.pop("NEBIUS_API_KEY", None)
+        os.environ.pop("NEBIUS_MODEL_ID", None)
+        os.environ.pop("OPENAI_API_KEY", None)
+        self.assertIsNone(normalise._quick_fragment("next 5 days and a dock"))
+        for message in ("move the market", "advance quickly",
+                        "next 5 days and a dock"):
+            self.assertIsNone(normalise.deterministic_expression(message), message)
+            with patch("normalise._llm_text_call", side_effect=AssertionError("LLM must not be called")):
+                req = normalise.normalise_letter(message)
+            self.assertEqual(req["op"], "error", message)
+            self.assertEqual(req["error"], "llm_not_configured", message)
+
+    def test_deterministic_quick_plan_falls_back_to_llm(self) -> None:
+        """Anything the quick parser can't map with certainty goes to the LLM."""
+        os.environ["NEBIUS_API_KEY"] = "test-key"
+        os.environ["NEBIUS_MODEL_ID"] = "test-model"
+        with patch("normalise._llm_text_call", return_value=('((build_house times 3) and (unknown "dragon"))', 40, None)):
+            req = normalise.normalise_letter("3 houses and a dragon")
+        self.assertEqual(req["op"], "plan_town")
+        self.assertNotIn("parser", req.get("meta", {}))  # LLM parsed it
+
+    def test_prompt_over_200_words_is_rejected_without_llm_call(self) -> None:
+        long_message = "please build " + " ".join(f"house{i}" for i in range(210))
+        with patch("normalise._llm_text_call", side_effect=AssertionError("LLM must not be called")):
+            req = normalise.normalise_letter(long_message)
+        self.assertEqual(req["op"], "error")
+        self.assertEqual(req["error"], "prompt_too_long")
+        self.assertIn("200", req["message"])
+
+    def test_prompt_at_200_words_still_reaches_llm(self) -> None:
+        message = " ".join(["word"] * 199) + " house"
+        with patch("normalise._llm_text_call", return_value=("build_house", 10, None)) as llm:
+            req = normalise.normalise_letter(message)
+        self.assertEqual(req["op"], "plan_town")
+        llm.assert_called_once()
+
     def test_llm_expression_becomes_plan(self) -> None:
         with patch("normalise._llm_text_call", return_value=("((build_house times 3) and build_market)", 40, None)):
             req = normalise.normalise_letter("Dear Artificial God, 3 houses and a market please.")
@@ -206,7 +300,7 @@ class NormaliseLetterTests(unittest.TestCase):
     def test_phase1_plan_becomes_plan_town(self) -> None:
         with patch("normalise._llm_text_call",
                    return_value=("add ((build_farm and build_factory) and build_shopping_mall)", 50, None)):
-            req = normalise.normalise_letter("build a grain farm, a factory and a mall")
+            req = normalise.normalise_letter("Dear Artificial God, build a grain farm, a factory and a mall")
         self.assertEqual(req["op"], "plan_town")
         self.assertEqual(req["plan"], "((build_farm and build_factory) and build_shopping_mall)")
         self.assertEqual(req["meta"]["intent"], "add")
@@ -215,7 +309,7 @@ class NormaliseLetterTests(unittest.TestCase):
         with patch("normalise._llm_text_call",
                    return_value=("add ((build_dentist and build_hospital) and "
                                  "(build_fire_services and build_police))", 60, None)):
-            req = normalise.normalise_letter("build a dental clinic, a hospital, a fire station and police")
+            req = normalise.normalise_letter("Dear Artificial God, build a dental clinic, a hospital, a fire station and police")
         self.assertEqual(req["op"], "plan_town")
         self.assertEqual(req["plan"],
                          "((build_dentist and build_hospital) and (build_fire_services and build_police))")
@@ -224,7 +318,7 @@ class NormaliseLetterTests(unittest.TestCase):
     def test_phase3_plan_becomes_plan_town(self) -> None:
         with patch("normalise._llm_text_call",
                    return_value=("add ((build_park and build_cinema) and build_stadium)", 55, None)):
-            req = normalise.normalise_letter("build a park, a movie theatre and an arena")
+            req = normalise.normalise_letter("Dear Artificial God, build a park, a movie theatre and an arena")
         self.assertEqual(req["op"], "plan_town")
         self.assertEqual(req["plan"], "((build_park and build_cinema) and build_stadium)")
         self.assertEqual(req["meta"]["intent"], "add")
@@ -232,7 +326,7 @@ class NormaliseLetterTests(unittest.TestCase):
     def test_phase4_plan_becomes_plan_town(self) -> None:
         with patch("normalise._llm_text_call",
                    return_value=("add (build_tourist_ship and build_car_mechanic)", 45, None)):
-            req = normalise.normalise_letter("build a pleasure boat and a garage")
+            req = normalise.normalise_letter("Dear Artificial God, build a pleasure boat and a garage")
         self.assertEqual(req["op"], "plan_town")
         self.assertEqual(req["plan"], "(build_tourist_ship and build_car_mechanic)")
         self.assertEqual(req["meta"]["intent"], "add")
@@ -241,14 +335,14 @@ class NormaliseLetterTests(unittest.TestCase):
         # explicit "more/additional" in the player's words forces "add",
         # even when the LLM emitted a plain expression
         with patch("normalise._llm_text_call", return_value=("(build_house times 3)", 30, None)):
-            req = normalise.normalise_letter("build additional 3 houses")
+            req = normalise.normalise_letter("Dear Artificial God, build additional 3 houses")
         self.assertEqual(req["meta"]["intent"], "add")
         self.assertEqual(req["plan"], "(build_house times 3)")  # unshifted here
 
     def test_add_prefix_expression_sets_intent(self) -> None:
         # the LLM's own "add" prefix marks a command that extends the town
         with patch("normalise._llm_text_call", return_value=("add (build_house times 3)", 30, None)):
-            req = normalise.normalise_letter("build 3 houses")
+            req = normalise.normalise_letter("Dear Artificial God, build 3 houses")
         self.assertEqual(req["meta"]["intent"], "add")
         self.assertEqual(req["plan"], "(build_house times 3)")  # prefix stripped
 
@@ -272,7 +366,7 @@ class NormaliseLetterTests(unittest.TestCase):
         # LLM prefix -> the new additive default; the agent shifts when it
         # has the state (see test_town_loop.AgentPlanFlowTests).
         with patch("normalise._llm_text_call", return_value=("(build_house times 3)", 30, None)):
-            req = normalise.normalise_letter("build 3 houses")
+            req = normalise.normalise_letter("Dear Artificial God, build 3 houses")
         self.assertEqual(req["meta"]["intent"], "add")
 
     def test_shift_tree_for_additions(self) -> None:
@@ -325,7 +419,7 @@ class NormaliseLetterTests(unittest.TestCase):
                      "prompt_tokens": 100, "completion_tokens": 50,
                      "tokens_per_sec": 155.8}
         with patch("normalise._llm_text_call", return_value=("build_house", 40, telemetry)):
-            req = normalise.normalise_letter("build a house")
+            req = normalise.normalise_letter("Dear Artificial God, build a house")
         self.assertEqual(req["op"], "plan_town")
         self.assertEqual(req["telemetry"], telemetry)
 
@@ -337,7 +431,7 @@ class NormaliseLetterTests(unittest.TestCase):
         good = "build_house"
         with patch("normalise._llm_text_call",
                    side_effect=[("garbage ((( ", 30, t1), (good, 40, t2)]):
-            req = normalise.normalise_letter("a house")
+            req = normalise.normalise_letter("Dear Artificial God, a house")
         self.assertEqual(req["op"], "plan_town")
         self.assertEqual(req["telemetry"], t2)
 
@@ -350,22 +444,31 @@ class NormaliseLetterTests(unittest.TestCase):
     def test_token_budget_deducted_from_usage(self) -> None:
         ledger = {"remaining": 1000}
         with patch("normalise._llm_text_call", return_value=("((build_dock))", 120, None)):
-            req = normalise.normalise_letter("a dock", token_budget=ledger)
+            req = normalise.normalise_letter("Dear Artificial God, a dock", token_budget=ledger)
         self.assertEqual(req["op"], "plan_town")
         self.assertEqual(ledger["remaining"], 880)
 
     def test_token_budget_exhausted_blocks_llm(self) -> None:
         ledger = {"remaining": 0}
         with patch("normalise._llm_text_call") as mock_call:
-            req = normalise.normalise_letter("a dock", token_budget=ledger)
+            req = normalise.normalise_letter("build something fancy", token_budget=ledger)
         self.assertEqual(req["op"], "error")
         self.assertEqual(req["error"], "token_budget_exhausted")
         mock_call.assert_not_called()
 
+    def test_token_budget_zero_still_allows_deterministic_parse(self) -> None:
+        # the quick parser costs nothing: even a spent pairing can build
+        # simple wishes
+        ledger = {"remaining": 0}
+        with patch("normalise._llm_text_call", side_effect=AssertionError("LLM must not be called")):
+            req = normalise.normalise_letter("build a dock", token_budget=ledger)
+        self.assertEqual(req["op"], "plan_town")
+        self.assertEqual(req["meta"]["parser"], "deterministic")
+
     def test_token_budget_can_go_negative_after_final_call(self) -> None:
         ledger = {"remaining": 50}
         with patch("normalise._llm_text_call", return_value=("((build_dock))", 120, None)):
-            req = normalise.normalise_letter("a dock", token_budget=ledger)
+            req = normalise.normalise_letter("Dear Artificial God, a dock", token_budget=ledger)
         self.assertEqual(req["op"], "plan_town")
         self.assertEqual(ledger["remaining"], -70)  # last call may overrun; next one is blocked
 
@@ -376,13 +479,13 @@ class NormaliseLetterTests(unittest.TestCase):
 
     def test_fenced_expression_unwrapped(self) -> None:
         with patch("normalise._llm_text_call", return_value=("```((build_dock))```", 10, None)):
-            req = normalise.normalise_letter("a dock please")
+            req = normalise.normalise_letter("Dear Artificial God, a dock please")
         self.assertEqual(req["plan"], "build_dock")
 
     def test_parse_fail_then_repair_retry_succeeds(self) -> None:
         good = "((build_house times 2) and build_dock)"
         with patch("normalise._llm_text_call", side_effect=[("garbage ((( ", 30, None), (good, 40, None)]) as mock_call:
-            req = normalise.normalise_letter("2 houses and a dock")
+            req = normalise.normalise_letter("Dear Artificial God, 2 houses and a dock")
         self.assertEqual(req["op"], "plan_town")
         self.assertEqual(mock_call.call_count, 2)
         self.assertIn("repair_error", mock_call.call_args.kwargs)
@@ -396,7 +499,7 @@ class NormaliseLetterTests(unittest.TestCase):
 
     def test_llm_exception_returns_structured_error(self) -> None:
         with patch("normalise._llm_text_call", side_effect=RuntimeError("http_500: oops")):
-            req = normalise.normalise_letter("a house")
+            req = normalise.normalise_letter("Dear Artificial God, a house")
         self.assertEqual(req["op"], "error")
 
     def test_no_llm_returns_error(self) -> None:

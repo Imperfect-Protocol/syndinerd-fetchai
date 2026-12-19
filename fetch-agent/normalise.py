@@ -51,6 +51,161 @@ KINDS = (
 
 _COMBINATOR_NODES = {"then": "seq", "and": "par", "or": "alt"}
 
+
+# ---------------------------------------------------------------------------
+# Deterministic quick plan (frozen LLM answer for the COMMON wishes): simple
+# phrases parse to plan expressions without any language model. Anything the
+# quick parser cannot map with certainty returns None and falls through to
+# the LLM normaliser, so it must be conservative by design.
+# ---------------------------------------------------------------------------
+
+_QUICK_SYNONYMS = {
+    # multi-word first: longest match wins
+    "town hall": "town_hall", "car park": "car_park", "market place": "market",
+    "shopping mall": "shopping_mall", "shopping centre": "shopping_mall",
+    "shopping center": "shopping_mall", "fire station": "fire_services",
+    "fire brigade": "fire_services", "police station": "police",
+    "movie theatre": "cinema", "movie theater": "cinema",
+    "tourist ship": "tourist_ship", "pleasure boat": "tourist_ship",
+    "car mechanic": "car_mechanic", "grain farm": "farm",
+    "fishing boat": "fishboat", "fishing boats": "fishboat",
+    # single word
+    "house": "house", "houses": "house", "home": "house", "homes": "house",
+    "dock": "dock", "harbour": "dock", "harbor": "dock", "port": "dock",
+    "boat": "fishboat", "boats": "fishboat", "ship": "tourist_ship",
+    "market": "market", "church": "church", "chapel": "church",
+    "churches": "church", "factories": "factory", "docks": "dock",
+    "yards": "yard", "parks": "park", "malls": "shopping_mall",
+    "clinics": "hospital", "hospitals": "hospital", "harbours": "dock",
+    "harbors": "dock", "theatres": "cinema", "theaters": "cinema",
+    "arenas": "stadium", "garages": "car_mechanic", "plants": "factory",
+    "yard": "yard", "farm": "farm", "factory": "factory", "plant": "factory",
+    "works": "factory", "mall": "shopping_mall", "dentist": "dentist",
+    "dental": "dentist", "clinic": "hospital", "hospital": "hospital",
+    "police": "police", "park": "park", "cinema": "cinema",
+    "theatre": "cinema", "theater": "cinema", "arena": "stadium",
+    "stadium": "stadium", "garage": "car_mechanic",
+}
+
+_QUICK_NUMBERS = {
+    "a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11,
+    "twelve": 12, "couple": 2, "both": 2,
+}
+
+_QUICK_POLITE = [
+    "please", "can you", "could you", "would you", "i would like", "i'd like",
+    "i want", "i need", "we need", "we would like", "let's", "lets",
+    "build me", "give me", "make me", "create", "construct", "add",
+    "build", "some", "more", "another", "extra", "additional", "new",
+]
+
+_QUICK_TOTAL_MARKERS = ("in total", "should have", "exactly", "at least",
+                        "consist of", "the town is to have")
+
+_QUICK_DAY_VERBS = ("advance", "next", "move", "skip", "progress", "wait", "go")
+_QUICK_DAY_FILLERS = ("forward", "ahead", "the")
+_QUICK_DAY_COUNT_WORDS = tuple(sorted(_QUICK_NUMBERS, key=len, reverse=True))
+_QUICK_DAY_RE = re.compile(
+    rf"^(?:{'|'.join(_QUICK_DAY_VERBS)})\s+"
+    rf"(?:(?:{'|'.join(_QUICK_DAY_FILLERS)})\s+)*"
+    rf"(?:(?P<count>\d+|{'|'.join(_QUICK_DAY_COUNT_WORDS)})\s+)?"
+    rf"(?:(?:{'|'.join(_QUICK_DAY_FILLERS)})\s+)*"
+    rf"days?"
+    rf"(?:\s+(?:{'|'.join(_QUICK_DAY_FILLERS)}))*$"
+)
+
+
+def _quick_fragment(fragment: str) -> str | None:
+    """One wish fragment -> 'build_kind [times N]' | 'next_day [times N]'."""
+    words = [w for w in fragment.replace(",", " ").split()
+             if w not in ("and", "then", "also", "plus")]
+    if not words:
+        return None
+    # day/advance fragment? One anchored regex: verb + optional fillers
+    # (forward/ahead/the) around an optional count (digits or number word).
+    day_match = _QUICK_DAY_RE.match(" ".join(words))
+    if day_match:
+        raw_count = day_match.group("count")
+        if raw_count is None:
+            count = 1
+        elif raw_count.isdigit():
+            count = int(raw_count)
+        else:
+            count = _QUICK_NUMBERS.get(raw_count, 0)
+        if count < 1:
+            return None
+        return "next_day" if count == 1 else f"next_day times {count}"
+    # count word first (digits or number word)
+    count = 1
+    if words[0].isdigit():
+        count = int(words[0])
+        words = words[1:]
+    elif words[0] in _QUICK_NUMBERS:
+        count = _QUICK_NUMBERS[words[0]]
+        words = words[1:]
+    # drop a trailing/leading filler ("of")
+    words = [w for w in words if w != "of"]
+    if not words:
+        return None
+    phrase = " ".join(words)
+    if phrase in _QUICK_SYNONYMS:
+        kind = _QUICK_SYNONYMS[phrase]
+    elif len(words) == 1 and words[0] in _QUICK_SYNONYMS:
+        kind = _QUICK_SYNONYMS[words[0]]
+    else:
+        return None
+    if count == 1:
+        return f"build_{kind}"
+    return f"build_{kind} times {count}"
+
+
+def deterministic_expression(user_text: str) -> tuple[str, str] | None:
+    """Quick-parse a simple wish into (expression, intent) with no LLM.
+    Returns None when anything is uncertain — the LLM normaliser then
+    takes over, exactly as before."""
+    raw = " ".join((user_text or "").lower().replace(";", ",").replace(":", ",").split())
+    if not raw:
+        return None
+    raw = raw.replace(",", " and ")  # commas are list separators
+    if " or " in raw:  # alternatives need the LLM's judgement
+        return None
+    intent = "add"
+    for marker in _QUICK_TOTAL_MARKERS:
+        if marker in raw:
+            intent = "total"
+            raw = raw.replace(marker, " ")
+    for phrase in sorted(_QUICK_POLITE, key=len, reverse=True):
+        raw = re.sub(rf"\b{re.escape(phrase)}\b", " ", raw)
+    raw = " ".join(raw.split())
+    if not raw:
+        return None
+    expression_parts = []
+    saw_day = False
+    saw_other = False
+    for phase in raw.split(" then "):
+        fragment_parts = []
+        for fragment in phase.split(" and "):
+            frag = fragment.strip(" .,!?'\"")
+            built = _quick_fragment(frag)
+            if built is None:
+                if not frag:  # doubled separator — harmless, skip
+                    continue
+                return None
+            if built.startswith("next_day"):
+                saw_day = True
+            else:
+                saw_other = True
+            fragment_parts.append(built)
+        if fragment_parts:
+            expression_parts.append("(" + " and ".join(fragment_parts) + ")")
+    if not expression_parts:
+        return None
+    if saw_day and saw_other:  # mixed day/build wishes stay with the LLM
+        return None
+    joiner = " then "
+    return joiner.join(expression_parts), intent
+
 SYSTEM_PROMPT = """You are the planner-parser for SyndiNERD, a city-building game. Read the
 player's message (a command, letter, essay or poem) and output ONE plan
 expression in the exact grammar below. Output ONLY the expression — no
@@ -128,6 +283,34 @@ Extraction rules:
 6. Placement areas ("5 at the lake") are NOT part of this format; extract
    counts only.
 7. Do not invent buildings, counts or timing that the player did not state.
+8. Day-advance phrasings: "advance 5 days", "next five days", "move three
+   days forward", "progress 2 days" -> (next_day times N) using the existing
+   next_day action; a single day ("next day", "skip a day", "advance day")
+   -> bare next_day.
+
+AGENT SKILLS (no buildings involved). If the message matches one, output
+its FORM and nothing else. Skills override building extraction: a skill
+message never becomes a plan.
+  pair      when: the message wants to connect/register a town ("pair with
+                me", "let's connect", "here is my code") and carries one
+                0x-hex code
+            form: (join 0xHEX)   <- code verbatim from the message
+  health    when: asking whether the agent/town is alive or responsive
+                ("are you there?", "self check")
+            form: self_check
+  identity  when: asking which town the sender is paired with
+            form: whoami
+  leave     when: asking to disconnect / unpair from the town
+            form: leave
+  state     when: asking about the town's day, credits or progress
+                ("how is my town?", "how rich am I?")
+            form: status
+  manual    when: asking how the game works — rules, what a building
+                needs, how people/profit/days work
+            form: rules
+  help      when: asking for help or saying they are stuck ("help",
+                "I'm stuck", "what now?")
+            form: help
 
 Examples:
 
@@ -142,11 +325,56 @@ add ((build_house times 3) and (build_market or (build_yard times 1)))
 
 "Please build a grain farm, a factory and a shopping mall."
 add ((build_farm and build_factory) and build_shopping_mall)
+
+"Hey, can you pair with me, I have this code 0x1234ab56 I would like to join that."
+(join 0x1234ab56)
+
+"So, how is my town doing these days?"
+status
+
+"Advance 5 days."
+(next_day times 5)
 """
 
 REPAIR_PROMPT = """Your previous output was not a valid plan expression.
 Error: {error}
 Return ONLY the corrected plan expression."""
+
+
+# Prompt-length guard: the normaliser LLM reads the WHOLE player message,
+# so runaway essays cost tokens and threaten the reply SLA.
+MAX_PROMPT_WORDS = 200
+
+
+# Local / info commands the LLM may emit instead of a plan expression
+# (see SYSTEM_PROMPT). Free-form phrasings of pairing, health checks,
+# identity, disconnects, town-state questions and rules questions map
+# onto these fixed forms; Python decides what each one runs.
+_LOCAL_FORM_RES = {
+    "self_check": re.compile(r"^\s*self[_\s-]*check\s*$", re.IGNORECASE),
+    "whoami": re.compile(r"^\s*who\s*ami\s*$", re.IGNORECASE),
+    "leave": re.compile(r"^\s*leave\s*$", re.IGNORECASE),
+    "status": re.compile(r"^\s*status\s*$", re.IGNORECASE),
+    "rules": re.compile(r"^\s*rules\s*$", re.IGNORECASE),
+    "help": re.compile(r"^\s*help\s*[.!]?\s*$", re.IGNORECASE),
+}
+_JOIN_FORM_RE = re.compile(r"^\s*\(?\s*join\s+(0[xX][0-9a-fA-F]{8,64})\s*\)?\s*[.!]?\s*$")
+
+
+def _special_form(expression: str) -> dict[str, Any] | None:
+    """Map a normaliser special form onto a routing op, or None."""
+    clean = (expression or "").strip()
+    join_match = _JOIN_FORM_RE.match(clean)
+    if join_match:
+        return {"op": "local", "kind": "join", "arg": join_match.group(1).lower()}
+    for kind, pattern in _LOCAL_FORM_RES.items():
+        if pattern.match(clean):
+            if kind == "status":
+                return {"op": "god_command", "command": "status"}
+            if kind == "rules":
+                return {"op": "rules"}
+            return {"op": "local", "kind": kind, "arg": None}
+    return None
 
 # Explicit additive markers in the player's own words: these force the
 # "add" intent even if the LLM emitted a plain expression.
@@ -465,6 +693,37 @@ def normalise_letter(user_text: str, *, timeout_seconds: float | None = None,
     if not raw:
         return {"op": "chat"}
 
+    # Deterministic quick plan first: simple wishes parse with zero LLM
+    # tokens (and run even for pairings whose token budget is spent).
+    # Anything uncertain returns None and falls through to the LLM.
+    quick = deterministic_expression(raw)
+    if quick is not None:
+        expression, quick_intent = quick
+        try:
+            tree = validate_plan_tree(parse_plan_expression(expression))
+        except Exception:
+            tree = None
+        if tree is not None and _has_actions(tree):
+            return {
+                "op": "plan_town",
+                "plan": expr_to_string(tree),
+                "tree": tree,
+                "meta": {"raw_length": len(raw), "intent": quick_intent,
+                         "parser": "deterministic"},
+                "telemetry": None,
+            }
+
+    word_count = len(raw.split())
+    if word_count > MAX_PROMPT_WORDS:
+        return {
+            "op": "error",
+            "error": "prompt_too_long",
+            "message": (
+                f"That message is {word_count} words — I read wishes up to "
+                f"{MAX_PROMPT_WORDS} words. Split it and send the first part."
+            ),
+        }
+
     if token_budget is not None and token_budget.get("remaining", 0) <= 0:
         return {
             "op": "error",
@@ -496,6 +755,11 @@ def normalise_letter(user_text: str, *, timeout_seconds: float | None = None,
             expression = _strip_fences(content)
             if expression.lower() == "nothing":
                 return {"op": "chat"}
+            special = _special_form(expression)
+            if special is not None:
+                if telemetry:
+                    special["telemetry"] = telemetry
+                return special
             # intent: the LLM prefixes with "add" (the default) or "total"
             # for explicit town specs; additive markers in the player's
             # words force "add" even if the LLM emitted a plain expression.

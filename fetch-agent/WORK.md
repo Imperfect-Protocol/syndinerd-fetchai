@@ -789,3 +789,89 @@ admin endpoints and verification commands. Verified: package `wasmer package
 get` shows 0.1.7; live root/inspector/agent_info/submit ready on
 `https://syndinerd-agent.imperfectprotocol.ie`; `skynerd_wasmer.sh status`
 and `ready` pass; smoke tests 38 OK; py_compile clean.
+
+## normaliser-local-command-skills
+
+- **Started:** 2026-12-19
+- **Status:** Done
+- **Completed:** 2026-12-19
+
+Free-form phrasings of agent commands now work end to end. The normaliser
+LLM learned an AGENT SKILLS table (pair/health/identity/leave/state/manual)
+emitting fixed forms: `(join 0xHEX)`, `self_check`, `whoami`, `leave`,
+`status`, `rules`. Python maps them in `normalise._special_form` and
+`agent.run_god_task` routes: local handlers, clean `status` God proxy, and
+a deterministic `rules` summary compiled from `simulator.ASSETS` (never an
+LLM answer). Unpaired senders now reach the normaliser
+(`agent._unpaired_dispatch`), so "0x… — connect that" pairs without the
+keyword. `match_local_command` gained a tolerant fallback (keyword +
+exactly one 0x-hex token) covering fences, backticks, quotes, punctuation,
+sentences. Prompt-length guard: `normalise.MAX_PROMPT_WORDS = 200`; longer
+messages return `prompt_too_long` without an LLM call. Verified: 236 tests
+OK (incl. new decorated-join, special-form, routing, word-limit tests).
+
+Follow-up (same day): the wasmer inspector patch crashed the Agentverse
+hosted runner (`'Agent' object has no attribute 'start_server'`, runner
+uAgents build lacks it). `create_uagent` now guards with `getattr` and
+returns early on hosted (platform manages serving); Wasmer/local still get
+the patched inspector URL. Verified: 236 tests OK, Agentverse start clean.
+
+## platform-split-entries
+
+- **Started:** 2026-12-19
+- **Status:** Done
+- **Completed:** 2026-12-19
+
+Split the two hosting platforms into explicit entry points and build
+folders — no more `if import succeeded` probing of wasmer_agent:
+- `fetch-agent/agent.py` = shared module AND Agentverse entry: zero Wasmer
+  knowledge; `create_uagent(endpoint=None)`; module-level `agent` guarded
+  to non-WASIX (the hosted runner preloads it).
+- `wasmer-agent/wasmer_main.py` = NEW Wasmer entry: WASIX almanac skip,
+  `create_uagent(endpoint=wasmer_agent.custom_endpoint())`, admin REST +
+  remote /connect via `attach_admin`, inspector URL patched onto
+  `start_server`, `agent.run()` under __main__.
+- Builds: `build-agent.sh` -> `dist/` (Agentverse only); NEW
+  `build-wasmer.sh` -> `wasmer-bundle/` (modules + wasmer_main.py +
+  wasmer.toml v0.1.13 with main-args /app/wasmer_main.py + app.yaml +
+  .env). Makefile: `make build|deploy` (Agentverse), `make
+  build-wasmer|deploy-wasmer` (Wasmer); `clean` clears both.
+- Wasmer-specific tests moved from test_smoke.py to NEW
+  test_wasmer_main.py (wired wasmer_main.agent).
+- Root cause fixed earlier in session: the wasmer start_server patch
+  crashed the Agentverse runner (`no attribute 'start_server'`) and my
+  first guard skipped chat-protocol registration (RuntimeError: Unable to
+  determine message model on every envelope).
+- Verified: 236 tests OK; Agentverse start clean; Wasmer v0.1.13 deployed,
+  GET / healthy with public inspector URL, /submit ready (HTTP 200
+  x-uagents-status: ready).
+
+## day-advance-phrasings
+
+- **Who:** Fetch Agent session
+- **Started:** 2026-12-19
+- **Status:** Done
+- **Completed:** 2026-12-19
+
+Task: deterministic quick-parser day-advance phrasings + LLM fallback
+prompt coverage.
+
+- **Task 1** — `normalise.py`: replaced `_QUICK_DAY_RE` / day handling in
+  `_quick_fragment` with one anchored regex: verbs `advance|next|move|skip|
+  progress|wait|go`, optional fillers `forward|ahead|the` around the
+  optional count (digits or `_QUICK_NUMBERS`; missing = 1), singular/plural
+  `day/days`; emits `next_day` / `next_day times N`. Mixed day+build wishes
+  return `None` so they stay with the LLM; negatives ("move the market",
+  "advance quickly", "next 5 days and a dock") fall through.
+- **Task 2** — `SYSTEM_PROMPT`: added extraction rule 8 covering day-advance
+  phrasings (`advance 5 days`, `next five days`, `move three days forward`,
+  `progress 2 days`, `skip a day`) -> `(next_day times N)` / bare
+  `next_day`, plus Examples entry `"Advance 5 days." -> (next_day times 5)`.
+- **Task 3** — `test_normalise.py`: extended
+  `test_deterministic_quick_plan_needs_no_llm` with all Task-1 phrases and
+  added `test_day_advance_quick_parser_negatives_fall_back` (no-LLM
+  invariant; unconfigured LLM -> `llm_not_configured`).
+- **Task 4** — Full suite: 240 tests OK. Fixed build scripts to bundle
+  `answer.py`. Built `dist/` and `wasmer-bundle/`, deployed Agentverse and
+  Wasmer app `0.1.15` (pending/see below).
+

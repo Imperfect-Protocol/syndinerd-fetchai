@@ -1,6 +1,6 @@
 [package]
 name = "sadhbh-c0d3/syndinerd-agent"
-version = "0.1.12"
+version = "0.1.15"
 description = "SyndiNERD Fetch.ai Agent - An agent that talks to Artificial God"
 license = "MIT"
 readme = "README.md"
@@ -19,5 +19,5 @@ runner = "https://webc.org/runner/wasi"
 
 [command.annotations.wasi]
 atom = "sadhbh-c0d3/fetch-agent:python"
-main-args = ["/app/agent.py"]
+main-args = ["/app/wasmer_main.py"]
 env = ["PYTHONEXECUTABLE=/bin/python3.13", "PYTHONPATH=/vendor:/app", "SSL_CERT_DIR=/etc/ssl/certs", "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"]
