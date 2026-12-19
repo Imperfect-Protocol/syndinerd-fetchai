@@ -872,6 +872,9 @@ prompt coverage.
   added `test_day_advance_quick_parser_negatives_fall_back` (no-LLM
   invariant; unconfigured LLM -> `llm_not_configured`).
 - **Task 4** — Full suite: 240 tests OK. Fixed build scripts to bundle
-  `answer.py`. Built `dist/` and `wasmer-bundle/`, deployed Agentverse and
-  Wasmer app `0.1.15` (pending/see below).
+  `answer.py` (imported by `agent.py`); committed `6b57a4f`. Built `dist/`
+  and `wasmer-bundle/`. Wasmer app `0.1.15` deployed and verified: GET /
+  `status: ok`, `/agent_info` custom `/submit`, logs show `wasmer_main.py`
+  inspector URL startup. Agentverse deploy blocked: `avctl` auth expired
+  (`avctl auth login` is interactive — waiting on user).
 
