@@ -704,3 +704,88 @@ code per spec.
   planner 24, placement 57, town_loop 24, smoke 32 — all OK; dist rebuilt.
 - **NT-7** — app console surfacing skipped (not trivial, no new UI per
   spec).
+
+## wasmer-wasix-package
+
+- **Who:** Fetch Agent session
+- **Started:** 2026-12-18
+- **Status:** Done
+- **Completed:** 2026-12-18
+
+Wasmer/WASIX packaging: new `shipmas-starter/wasmer-agent/` builds and
+publishes `sadhbh-c0d3/fetch-agent@0.1.1` (Python 3.13.15 WASIX runtime from
+`python/python@3.13.20` + WASIX wheels for uagents/uagents-core/
+python-dotenv in `/vendor` + grpc stub; no application code in the package). Root
+`wasmer.toml` depends on it (`module = "sadhbh-c0d3/fetch-agent:python"`,
+runs `/app/agent.py`), and `make build` copies `wasmer.toml` + `app.yaml`
+into `dist/`. `fetch-agent/agent.py` gained a WASIX-only guard skipping the
+blocking Almanac gRPC version probe in `Agent.__init__`. Verified:
+`make build`; `cd dist && wasmer run --net . -- --local-test "self check"`
+(god/llm configured from dist/.env); agent startup in WASIX with a dummy
+seed; published package import test; smoke tests green.
+
+## uagent-admin-rest
+
+- **Who:** Fetch Agent session
+- **Started:** 2026-12-19
+- **Status:** Done
+- **Completed:** 2026-12-19
+
+Added admin REST endpoints to the uAgent's ASGI server (inside
+`create_uagent()`): `POST /admin/stop` cancels the mailbox client's
+`_check_mailbox_loop` task(s) and best-effort marks the agent inactive on
+Agentverse; `POST /admin/start` restarts `MailboxClient.run()` and marks it
+active. Optional `ADMIN_APIKEY` env gates the endpoints (`{"apikey": "..."}`
+or `{"token": "..."}`); default open. `ADMIN_APIKEY` is provided at runtime
+only (not in `.env`/`.env.example`); helper `skynerd_wasmer.sh start|stop`
+calls the endpoints using the env var. Responses: `{"status": "stopped|already_stopped|started|
+already_started|unauthorized", "mailbox": "..."}`. Tests: 2 smoke tests
+(stop/start lifecycle with a fake mailbox client; ADMIN_TOKEN gating);
+smoke 34 OK. Verified live locally on port 8123 with curl: stop/start/stop.
+
+## wasmer-custom-mode
+
+- **Who:** Fetch Agent session
+- **Started:** 2026-12-19
+- **Status:** Done
+- **Completed:** 2026-12-19
+
+Moved the admin REST endpoints (`POST /admin/stop`, `POST /admin/start`) into
+the `sadhbh-c0d3/fetch-agent` Wasmer package (`wasmer-agent/wasmer_agent.py`
+-> `vendor/wasmer_agent.py`), together with a Custom-mode helper and a
+health endpoint. `fetch-agent/agent.py` now imports `wasmer_agent` when
+present: under WASIX it defaults to Custom connection mode (uAgent endpoint
+`https://syndinerd-agent.wasmer.app/submit`, no mailbox polling) and attaches
+the admin endpoints; outside WASIX it falls back to mailbox unless
+`AGENT_CONNECTION=custom`. `wasmer_agent.attach_admin` also adds `GET /`
+returning 200 (`{"status":"ok","agent":...}`) so Wasmer Edge health checks
+stop restarting the app. Package `sadhbh-c0d3/fetch-agent@0.1.4` published;
+app `sadhbh-c0d3/syndinerd-agent@0.1.8` deployed (Custom mode, active
+`dav_Ko6Iot9u3X49`). Verified: `agent_info` shows `agent_type: custom` +
+`/submit` endpoint; no mailbox client logs; root 200; admin stop/start
+return `{"status":"stopped|started","mailbox":"none"}` and toggle status
+inactive/active; readiness ready; 36 smoke tests OK.
+
+## wasmer-package-0.1.7-docs
+
+- **Who:** Fetch Agent session
+- **Started:** 2026-12-19
+- **Status:** Done
+- **Completed:** 2026-12-19
+
+Published latest runtime package `sadhbh-c0d3/fetch-agent@0.1.7` to Wasmer
+with corrected public URL default `https://syndinerd-agent.imperfectprotocol.ie`
+(`wasmer-agent/wasmer_agent.py`, `fetch-agent/agent.py`, smoke tests updated).
+Bumped root app `wasmer.toml` to `0.1.12` depending on `fetch-agent@=0.1.7`,
+rebuilt `dist/`, and deployed app `sadhbh-c0d3/syndinerd-agent@0.1.12` (active
+v13 `dav_RrWI0tjub0w6`). Updated docs HOW TO in `wasmer-agent/README.md`,
+`fetch-agent/README.md`, `fetch-agent/docs/README.md`, root `README.md`, and
+`skynerd_wasmer.sh` help: runtime rebuild/publish, app build/deploy, Wasmer
+custom domain, Cloudflare DNS setup (CNAME `syndinerd-agent` ->
+`vgh0i6t5p3v3.id.wasmer.app`, DNS-only; orange-cloud proxy requires Full
+strict + path exemptions for `/submit`, `/connect`, `/disconnect`,
+`/agent_info`, `/admin/*`, `/`, `/inspector`), Agentverse Custom connect,
+admin endpoints and verification commands. Verified: package `wasmer package
+get` shows 0.1.7; live root/inspector/agent_info/submit ready on
+`https://syndinerd-agent.imperfectprotocol.ie`; `skynerd_wasmer.sh status`
+and `ready` pass; smoke tests 38 OK; py_compile clean.

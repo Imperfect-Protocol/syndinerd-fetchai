@@ -19,6 +19,7 @@ import re
 import sys
 import threading
 import time
+import urllib.parse
 from collections import OrderedDict
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -902,6 +903,19 @@ def create_uagent():
         TextContent,
         chat_protocol_spec,
     )
+    try:
+        import wasmer_agent  # bundled by the sadhbh-c0d3/fetch-agent Wasmer package
+    except ImportError:
+        wasmer_agent = None
+
+    if sys.platform == "wasix":
+        # WASIX gRPC contract queries block during Agent init; the Almanac
+        # contract is not used by the mailbox chat agent — skip the probe.
+        try:
+            import uagents.agent as _uagents_agent
+            _uagents_agent.get_almanac_contract = lambda *args, **kwargs: None
+        except Exception:
+            pass
 
     seed = os.getenv("AGENT_SEED", "").strip()
 
@@ -913,30 +927,76 @@ def create_uagent():
         except RuntimeError:
             asyncio.set_event_loop(asyncio.new_event_loop())
 
+    # Custom mode (public Wasmer endpoint, no mailbox polling) when the
+    # wasmer_agent runtime helper is available; otherwise mailbox as before.
+    custom_endpoint = wasmer_agent.custom_endpoint() if wasmer_agent is not None else None
+
     if seed:
         # Local run: derive a stable identity from AGENT_SEED.
-        agent = Agent(
-            name=os.getenv("AGENT_NAME", "shipmas-specialist"),
-            seed=seed,
-            port=_int_env("AGENT_PORT", 8001),
-            mailbox=os.getenv("AGENT_MAILBOX", "true").lower() == "true",
-        )
+        agent_kwargs = {
+            "name": os.getenv("AGENT_NAME", "shipmas-specialist"),
+            "seed": seed,
+            "port": _int_env("AGENT_PORT", 8001),
+        }
+        if custom_endpoint:
+            agent_kwargs["endpoint"] = [custom_endpoint]
+            agent_kwargs["mailbox"] = False
+        else:
+            agent_kwargs["mailbox"] = os.getenv("AGENT_MAILBOX", "true").lower() == "true"
+        agent = Agent(**agent_kwargs)
     else:
         # Hosted on Agentverse: the platform manages identity/mailbox, no seed.
-        agent = Agent(name=os.getenv("AGENT_NAME", "shipmas-specialist"))
+        if custom_endpoint:
+            agent = Agent(name=os.getenv("AGENT_NAME", "shipmas-specialist"),
+                          endpoint=[custom_endpoint], mailbox=False)
+        else:
+            agent = Agent(name=os.getenv("AGENT_NAME", "shipmas-specialist"))
+
+    # Point the Agentverse inspector link at the public Wasmer URL instead of
+    # the in-container 127.0.0.1:PORT (override with AGENT_PUBLIC_URL).
+    _original_start_server = agent.start_server
+
+    async def _start_server():
+        public_url = os.getenv("AGENT_PUBLIC_URL", "").strip()
+        if not public_url and sys.platform == "wasix":
+            public_url = "https://syndinerd-agent.imperfectprotocol.ie"
+        if not public_url:
+            await _original_start_server()
+            return
+        if getattr(agent, "_enable_agent_inspector", True):
+            inspector_url = f"{agent._agentverse.url}/inspect/"
+            escaped_uri = urllib.parse.quote(public_url, safe="/")
+            agent._logger.info(
+                f"Agent inspector available at {inspector_url}"
+                f"?uri={escaped_uri}&address={agent.address}"
+            )
+        await agent._server.serve()
+
+    agent.start_server = _start_server
+
+    if wasmer_agent is not None:
+        wasmer_agent.attach_admin(agent)
 
     chat_proto = Protocol(spec=chat_protocol_spec)
 
     @chat_proto.on_message(ChatMessage)
     async def on_chat_message(ctx: Context, sender: str, msg: ChatMessage):
-        # 1. Immediate acknowledgement so ASI:One knows the agent is alive
-        await ctx.send(
-            sender,
-            ChatAcknowledgement(
-                timestamp=datetime.now(timezone.utc),
-                acknowledged_msg_id=msg.msg_id,
-            ),
-        )
+        # 1. Immediate acknowledgement so ASI:One knows the agent is alive.
+        #    Hosted mailbox sends can wedge forever; a timeout here keeps the
+        #    handler (and the serial envelope queue) from stalling.
+        try:
+            await asyncio.wait_for(
+                ctx.send(
+                    sender,
+                    ChatAcknowledgement(
+                        timestamp=datetime.now(timezone.utc),
+                        acknowledged_msg_id=msg.msg_id,
+                    ),
+                ),
+                timeout=10.0,
+            )
+        except asyncio.TimeoutError:
+            ctx.logger.info("warning: acknowledgement send timed out (10s)")
 
         # 2. Inspect session lifecycle frames and extract user text
         for item in msg.content:
@@ -949,6 +1009,24 @@ def create_uagent():
         if not user_text:
             return
 
+        ctx.logger.info(f"Handling inbound text ({len(user_text)} chars)")
+
+        # 3. Rehydrate this sender's pairing from Agent Storage (hosted
+        #    runners reset globals between invocations). Storage calls run
+        #    in a worker thread under a timeout: a wedged platform storage
+        #    must never block the event loop and stall the envelope queue.
+        try:
+            await asyncio.wait_for(
+                asyncio.to_thread(load_persisted_pairing, ctx.storage, sender, ctx.logger),
+                timeout=5.0,
+            )
+            await asyncio.wait_for(
+                asyncio.to_thread(load_persisted_plan, ctx.storage, sender, ctx.logger),
+                timeout=5.0,
+            )
+        except asyncio.TimeoutError:
+            ctx.logger.info("warning: storage rehydration timed out (5s); continuing cold")
+
         # 3. Rehydrate this sender's pairing from Agent Storage (hosted
         #    runners reset globals between invocations).
         load_persisted_pairing(ctx.storage, sender, log=ctx.logger)
@@ -959,7 +1037,6 @@ def create_uagent():
         local = match_local_command(strip_handle_prefix(user_text.strip()))
         if not (local and local[0] == "self_check"):
             track_shipmas_user(sender, log=ctx.logger)
-        ctx.logger.info(f"Handling inbound text ({len(user_text)} chars)")
 
         # 5. Run specialist workflow under the hard <15s SLA guard
         reply_text = await handle_user_query(
@@ -969,18 +1046,36 @@ def create_uagent():
             log=ctx.logger,
         )
 
-        # 6. Persist the (possibly new or cleared) pairing for next invocation
-        persist_pairing(ctx.storage, sender, log=ctx.logger)
-        persist_pending_plan(ctx.storage, sender, log=ctx.logger)
+        # 6. Persist the (possibly new or cleared) pairing for next
+        #    invocation — same timeout treatment as the loads.
+        try:
+            await asyncio.wait_for(
+                asyncio.to_thread(persist_pairing, ctx.storage, sender, ctx.logger),
+                timeout=5.0,
+            )
+            await asyncio.wait_for(
+                asyncio.to_thread(persist_pending_plan, ctx.storage, sender, ctx.logger),
+                timeout=5.0,
+            )
+        except asyncio.TimeoutError:
+            ctx.logger.info("warning: storage persist timed out (5s); skipping")
 
-        await ctx.send(
-            sender,
-            ChatMessage(
-                timestamp=datetime.now(timezone.utc),
-                msg_id=uuid4(),
-                content=[TextContent(type="text", text=reply_text)],
-            ),
-        )
+        # Reply send also gets a timeout: never let a wedged mailbox stall
+        # the envelope queue for every later sender.
+        try:
+            await asyncio.wait_for(
+                ctx.send(
+                    sender,
+                    ChatMessage(
+                        timestamp=datetime.now(timezone.utc),
+                        msg_id=uuid4(),
+                        content=[TextContent(type="text", text=reply_text)],
+                    ),
+                ),
+                timeout=10.0,
+            )
+        except asyncio.TimeoutError:
+            ctx.logger.info("warning: reply send timed out (10s)")
 
     @chat_proto.on_message(ChatAcknowledgement)
     async def on_ack(ctx: Context, sender: str, msg: ChatAcknowledgement):
