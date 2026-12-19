@@ -110,6 +110,203 @@ class PlannerNextTests(unittest.TestCase):
             self.assertIn(f"build {COMMAND_LABELS[kind]}", RULES_GRAPH)
         self.assertEqual(len(RULES_GRAPH), len(simulator.ASSETS))
 
+    def test_phase1_rules_graph_edges(self) -> None:
+        # nexus-phase-1-industry: farm/factory/mall with staff gating
+        self.assertEqual(RULES_GRAPH["build farm"]["requires"], ["town_hall"])
+        self.assertEqual(RULES_GRAPH["build farm"]["staff"], 4)
+        self.assertEqual(RULES_GRAPH["build factory"]["requires"], ["farm"])
+        self.assertEqual(RULES_GRAPH["build factory"]["staff"], 10)
+        self.assertEqual(RULES_GRAPH["build shopping mall"]["requires"], ["town_hall"])
+        self.assertEqual(RULES_GRAPH["build shopping mall"]["staff"], 16)
+
+    def test_phase2_rules_graph_edges(self) -> None:
+        # nexus-phase-2-services: civic services, staff-gated
+        expected = {
+            "build dentist": 2,
+            "build hospital": 8,
+            "build fire services": 3,
+            "build police": 3,
+        }
+        for edge, staff in expected.items():
+            self.assertEqual(RULES_GRAPH[edge]["requires"], ["town_hall"], edge)
+            self.assertEqual(RULES_GRAPH[edge]["staff"], staff, edge)
+
+    def test_phase2_civic_builds_are_staff_gated(self) -> None:
+        # hall only (pop 4): hospital needs 8 free settlers -> blocked
+        planner = Planner({"t": "build", "kind": "hospital", "count": 1}, "0xtest")
+        step = planner.next(state(buildings=[hall()]))
+        self.assertIsNone(step.command)
+        self.assertIn("needs 8 free settlers", step.message)
+        # hall + 1 house (pop 12): hospital builds
+        buildings = [hall(), {"kind": "house", "complete": True}]
+        step = planner.next(state(buildings=buildings))
+        self.assertEqual(step.command, "build hospital")
+
+    def test_phase2_welfare_scales_population_and_unlocks_second_market(self) -> None:
+        # 4 houses base pop 36; the four services add welfare 5 ->
+        # multiplier 1.25 -> pop 45, so a 2nd market fits (peoplePer 30)
+        houses = [{"kind": "house", "complete": True} for _ in range(4)]
+        services = [{"kind": "dentist", "complete": True},
+                    {"kind": "fire_services", "complete": True},
+                    {"kind": "police", "complete": True},
+                    {"kind": "hospital", "complete": True}]
+        planner = Planner({"t": "build", "kind": "market", "count": 2}, "0xtest")
+        step = planner.next(state(credits=10_000, buildings=[
+            hall(), *houses, *services, {"kind": "market", "complete": True}]))
+        self.assertEqual(planner.welfare, 5)
+        self.assertEqual(planner.population, 45)
+        self.assertEqual(step.command, "build market")
+        # without the services (pop 36) the cap allows only 1 market
+        planner2 = Planner({"t": "build", "kind": "market", "count": 2}, "0xtest")
+        step2 = planner2.next(state(credits=10_000, buildings=[
+            hall(), *houses, {"kind": "market", "complete": True}]))
+        self.assertEqual(planner2.population, 36)
+        self.assertIsNone(step2.command)
+        self.assertIn("can support 1 market", step2.message)
+
+    def test_phase3_rules_graph_edges(self) -> None:
+        # nexus-phase-3-leisure: park (no staff), cinema, stadium
+        expected = {"build park": 0, "build cinema": 5, "build stadium": 12}
+        for edge, staff in expected.items():
+            self.assertEqual(RULES_GRAPH[edge]["requires"], ["town_hall"], edge)
+            self.assertEqual(RULES_GRAPH[edge]["staff"], staff, edge)
+
+    def test_phase3_stadium_is_staff_gated(self) -> None:
+        planner = Planner({"t": "build", "kind": "stadium", "count": 1}, "0xtest")
+        # hall only (pop 4): stadium needs 12 free settlers -> blocked
+        step = planner.next(state(buildings=[hall()]))
+        self.assertIsNone(step.command)
+        self.assertIn("needs 12 free settlers", step.message)
+        # hall + 1 house (pop 12): exactly 12 free -> builds
+        buildings = [hall(), {"kind": "house", "complete": True}]
+        step = planner.next(state(buildings=buildings))
+        self.assertEqual(step.command, "build stadium")
+
+    def test_phase3_park_welfare_scales_population(self) -> None:
+        # hall + 5 houses = base 44; park welfare 1 -> floor(44*1.05)=46
+        houses = [{"kind": "house", "complete": True} for _ in range(5)]
+        planner = Planner({"t": "build", "kind": "cinema", "count": 1}, "0xtest")
+        step = planner.next(state(credits=10_000, buildings=[
+            hall(), *houses, {"kind": "park", "complete": True}]))
+        self.assertEqual(planner.welfare, 1)
+        self.assertEqual(planner.population, 46)
+        self.assertEqual(step.command, "build cinema")
+
+    def test_phase3_park_people_per_cap(self) -> None:
+        # park: peoplePer 24, need 0 -> allowed = 1 + floor(pop/24)
+        planner = Planner({"t": "build", "kind": "park", "count": 2}, "0xtest")
+        buildings = [hall(), {"kind": "house", "complete": True},
+                     {"kind": "house", "complete": True},
+                     {"kind": "park", "complete": True}]
+        step = planner.next(state(buildings=buildings))  # pop 20 -> allowed 1
+        self.assertIsNone(step.command)
+        self.assertIn("can support 1 park", step.message)
+        # pop 44 (hall + 5 houses): allowed = 1 + 44//24 = 2
+        buildings = [hall()] + [{"kind": "house", "complete": True} for _ in range(5)] + [
+            {"kind": "park", "complete": True}]
+        step = planner.next(state(buildings=buildings))
+        self.assertEqual(step.command, "build park")
+
+    def test_phase4_rules_graph_edges(self) -> None:
+        # nexus-phase-4-waterfront
+        self.assertEqual(RULES_GRAPH["build tourist ship"]["requires"], ["dock"])
+        self.assertEqual(RULES_GRAPH["build tourist ship"]["staff"], 2)
+        self.assertEqual(RULES_GRAPH["build tourist ship"]["max_per"], {"dock": 2})
+        self.assertEqual(RULES_GRAPH["build car mechanic"]["requires"], ["car_park"])
+        self.assertEqual(RULES_GRAPH["build car mechanic"]["staff"], 2)
+        self.assertEqual(RULES_GRAPH["build car mechanic"]["max_per"], {})
+
+    def test_phase4_tourist_ship_requires_dock_and_berths(self) -> None:
+        planner = Planner({"t": "build", "kind": "tourist_ship", "count": 1}, "0xtest")
+        # no dock: blocked
+        step = planner.next(state(buildings=[hall(), {"kind": "house", "complete": True}]))
+        self.assertIsNone(step.command)
+        self.assertIn("requires a started dock", step.message)
+        # dock + house + 2 ships already placed: third blocked by 2-per-dock cap
+        buildings = [hall(), {"kind": "house", "complete": True},
+                     {"kind": "dock", "complete": True},
+                     {"kind": "tourist_ship", "complete": True},
+                     {"kind": "tourist_ship", "complete": True}]
+        planner = Planner({"t": "build", "kind": "tourist_ship", "count": 3}, "0xtest")
+        step = planner.next(state(credits=10_000, buildings=buildings))
+        self.assertIsNone(step.command)
+        self.assertIn("at most 2 tourist ship per dock", step.message)
+
+    def test_phase4_car_mechanic_requires_car_park(self) -> None:
+        planner = Planner({"t": "build", "kind": "car_mechanic", "count": 1}, "0xtest")
+        buildings = [hall(), {"kind": "house", "complete": True}]
+        step = planner.next(state(buildings=buildings))
+        self.assertIsNone(step.command)
+        self.assertIn("requires a started car park", step.message)
+        buildings.append({"kind": "car_park", "complete": True})
+        step = planner.next(state(buildings=buildings))
+        self.assertEqual(step.command, "build car mechanic")
+
+    def test_people_per_cap_gates_extra_farm(self) -> None:
+        # hall + 1 house (pop 12): 1 farm allowed, second blocked by peoplePer 24
+        planner = Planner({"t": "build", "kind": "farm", "count": 2}, "0xtest")
+        buildings = [hall(), {"kind": "house", "complete": True}]
+        step = planner.next(state(buildings=buildings))
+        self.assertEqual(step.command, "build farm")
+        buildings.append({"kind": "farm", "complete": True})
+        step = planner.next(state(buildings=buildings))
+        self.assertIsNone(step.command)
+        self.assertIn("can support 1 farm", step.message)
+        # pop 28 (hall + 3 houses): allowed = 1 + (28-4)//24 = 2
+        buildings = [hall()] + [{"kind": "house", "complete": True} for _ in range(3)] + [
+            {"kind": "farm", "complete": True}]
+        step = planner.next(state(buildings=buildings))
+        self.assertEqual(step.command, "build farm")
+
+    def test_people_per_cap_gates_extra_mall(self) -> None:
+        # hall + 8 houses (pop 68): allowed = 1 + (68-16)//48 = 2 malls
+        planner = Planner({"t": "build", "kind": "shopping_mall", "count": 3}, "0xtest")
+        buildings = [hall()] + [{"kind": "house", "complete": True} for _ in range(8)]
+        step = planner.next(state(buildings=buildings))
+        self.assertEqual(step.command, "build shopping mall")
+        buildings += [{"kind": "shopping_mall", "complete": True},
+                      {"kind": "shopping_mall", "complete": True}]
+        step = planner.next(state(buildings=buildings))
+        self.assertIsNone(step.command)
+        self.assertIn("can support 2 shopping mall", step.message)
+
+    def test_phase1_factory_waits_for_farm_and_staff(self) -> None:
+        planner = Planner({"t": "build", "kind": "factory", "count": 1}, "0xtest")
+        # hall only: factory needs a started farm (and 10 free staff)
+        step = planner.next(state(buildings=[hall()]))
+        self.assertIsNone(step.command)
+        self.assertIn("requires a started farm", step.message)
+        # farm started, hall + 2 houses complete = population 20; farm staff 4
+        # -> 16 free -> factory staff 10 fits
+        buildings = [hall(), {"kind": "house", "complete": True},
+                     {"kind": "house", "complete": True},
+                     {"kind": "farm", "complete": False}]
+        step = planner.next(state(buildings=buildings))
+        self.assertEqual(step.command, "build factory")
+        # not enough free staff: hall+1 house = 12 pop, farm staff 4 -> 8 free < 10
+        buildings = [hall(), {"kind": "house", "complete": True},
+                     {"kind": "farm", "complete": True}]
+        step = planner.next(state(buildings=buildings))
+        self.assertIsNone(step.command)
+        self.assertIn("needs 10 free settlers", step.message)
+
+    def test_phase1_farm_and_mall_staff_gating(self) -> None:
+        # farm: 4 free staff; hall+1 house = 12 pop -> build farm
+        planner = Planner({"t": "build", "kind": "farm", "count": 1}, "0xtest")
+        buildings = [hall(), {"kind": "house", "complete": True}]
+        step = planner.next(state(buildings=buildings))
+        self.assertEqual(step.command, "build farm")
+        # mall needs 16 free: hall+1 house = 12 -> blocked
+        planner = Planner({"t": "build", "kind": "shopping_mall", "count": 1}, "0xtest")
+        step = planner.next(state(buildings=buildings))
+        self.assertIsNone(step.command)
+        self.assertIn("needs 16 free settlers", step.message)
+        # hall + 2 houses = 20 free -> mall builds
+        buildings = [hall(), {"kind": "house", "complete": True},
+                     {"kind": "house", "complete": True}]
+        step = planner.next(state(buildings=buildings))
+        self.assertEqual(step.command, "build shopping mall")
+
     def test_every_command_matches_the_rules_graph(self) -> None:
         """INVARIANT: any command next(state) emits is legal per ASSETS at
         that exact state — checked here by an INDEPENDENT re-implementation

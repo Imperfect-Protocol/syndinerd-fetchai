@@ -70,6 +70,8 @@ What is wired out of the box:
 
 See [`fetch-agent/README.md`](./fetch-agent/README.md) for the Agent Inspector + Mailbox registration checklist.
 
+**Wasmer Edge deployment (live):** `https://syndinerd-agent.imperfectprotocol.ie` runs the `sadhbh-c0d3/fetch-agent` WASIX runtime package in Agentverse Custom mode (`/submit`). See [`fetch-agent/docs/README.md`](./fetch-agent/docs/README.md#wasmer-edge-deployment-how-to) for runtime build/publish, app deploy, Cloudflare DNS setup (CNAME DNS-only), Agentverse Custom connect, admin endpoints, and verification commands.
+
 ---
 
 ## Nebius Token Factory

@@ -1,0 +1,5 @@
+name: syndinerd-agent
+owner: sadhbh-c0d3
+package: .
+kind: wasmer.io/App.v0
+app_id: da_2J7IAtxUv7pY
