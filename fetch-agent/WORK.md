@@ -879,3 +879,22 @@ prompt coverage.
   `avctl hosting deploy -y` uploaded `answer.py` + `normalise.py` and
   restarted agent `agent1qwuqrps8u49t6asess27zhwjq8qeashlu3zz7zye9jq6yj936qxsz03pgqn`.
 
+## collaboration-thread-word-count
+
+- **Who:** Fetch Agent session
+- **Started:** 2026-12-20
+- **Status:** Done
+- **Completed:** 2026-12-20
+
+Fixed the 200-word guard counting the whole multi-agent collaboration
+transcript instead of the latest turn. Kitana's wrapper repeats
+`Conversation so far:` with every turn, so inbound text grew 1368→1969→2390
+chars and word totals 230→331→401 while her latest messages shrank. Added
+`normalise.latest_message_text()` (parses the wrapper conservatively, learns
+speaker labels, strips the trailing `You are SyndiNERD...` instruction,
+returns the latest peer message; plain messages unchanged) and use it at the
+start of `normalise_letter` before the quick parser, word count and LLM call.
+Tests: `test_collaboration_thread_counts_only_latest_message` (260-word
+context + old turns + short latest `Wish: build town hall` reaches LLM with
+only the latest text, no `prompt_too_long`) and plain-message preservation.
+

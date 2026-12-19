@@ -275,6 +275,41 @@ class NormaliseLetterTests(unittest.TestCase):
         self.assertEqual(req["op"], "plan_town")
         self.assertNotIn("parser", req.get("meta", {}))  # LLM parsed it
 
+    def test_collaboration_thread_counts_only_latest_message(self) -> None:
+        """A multi-agent wrapper repeats the whole thread each turn; only the
+        latest speaker message counts toward the 200-word guard."""
+        long_context = " ".join(["context"] * 260)
+        wrapper = (
+            "You are participating in a collaboration.\n\n"
+            "Task: other\n"
+            f"Objective: {long_context}\n"
+            "Context: build the town\n\n"
+            "Conversation so far:\n"
+            "Kitana's Dream: old message with many words " + " ".join(["old"] * 80) + "\n"
+            "SyndiNERD: paired with your town\n"
+            "Kitana's Dream: Counter bug: your totals rise each turn. "
+            "Count only the latest message. Wish: build town hall.\n\n"
+            "You are SyndiNERD. Please respond to continue the conversation.\n"
+        )
+        self.assertEqual(
+            normalise.latest_message_text(wrapper),
+            "Counter bug: your totals rise each turn. Count only the latest message. Wish: build town hall.",
+        )
+        os.environ["NEBIUS_API_KEY"] = "test-key"
+        os.environ["NEBIUS_MODEL_ID"] = "test-model"
+        with patch("normalise._llm_text_call", return_value=("build_town_hall", 10, None)) as llm:
+            req = normalise.normalise_letter(wrapper)
+        self.assertEqual(req["op"], "plan_town")
+        self.assertEqual(req["plan"], "build_town_hall")
+        self.assertEqual(
+            llm.call_args.args[0],
+            "Counter bug: your totals rise each turn. Count only the latest message. Wish: build town hall.",
+        )
+
+    def test_plain_message_is_not_rewritten_by_latest_message_text(self) -> None:
+        text = "please build a house"
+        self.assertEqual(normalise.latest_message_text(text), text)
+
     def test_prompt_over_200_words_is_rejected_without_llm_call(self) -> None:
         long_message = "please build " + " ".join(f"house{i}" for i in range(210))
         with patch("normalise._llm_text_call", side_effect=AssertionError("LLM must not be called")):

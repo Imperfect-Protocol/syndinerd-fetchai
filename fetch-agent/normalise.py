@@ -345,6 +345,69 @@ Return ONLY the corrected plan expression."""
 # so runaway essays cost tokens and threaten the reply SLA.
 MAX_PROMPT_WORDS = 200
 
+# Multi-agent collaboration wrappers (e.g. Kitana) send the whole transcript
+# each turn: a header block, "Conversation so far:" with every turn, then a
+# trailing "You are SyndiNERD..." instruction. Only the latest turn is the
+# player's message — counting the transcript makes the word total grow each
+# turn until the guard rejects short messages.
+_COLLAB_MARKER_RE = re.compile(r"(?im)^[ \t]*Conversation so far:[ \t]*$")
+_COLLAB_TRAILER_RE = re.compile(r"(?im)^[ \t]*You are [^\n]*Please respond[^\n]*$")
+_COLLAB_SPEAKER_RE = re.compile(
+    r"^[ \t]*([A-Za-z][A-Za-z0-9'’._-]*(?: [A-Za-z0-9'’._-]+){0,4}):[ \t]*(.*)$"
+)
+
+
+def latest_message_text(user_text: str) -> str:
+    """Return only the latest message from a collaboration transcript.
+
+    Plain messages (no "Conversation so far:" block) are returned unchanged.
+    Inside a wrapper, speaker blocks are parsed conservatively: the first
+    speaker name is learned, plus "SyndiNERD"/assistant/user labels; other
+    colon-prefixed lines remain part of the current message body. Returns the
+    last peer message (or the last block if only the agent spoke)."""
+    raw = (user_text or "").strip()
+    markers = list(_COLLAB_MARKER_RE.finditer(raw))
+    if not markers:
+        return raw
+    body = raw[markers[-1].end():]
+    trailer = _COLLAB_TRAILER_RE.search(body)
+    if trailer:
+        body = body[:trailer.start()]
+
+    speakers: set[str] = set()
+    blocks: list[tuple[str, str]] = []
+    current_name: str | None = None
+    current_lines: list[str] = []
+    for line in body.splitlines():
+        match = _COLLAB_SPEAKER_RE.match(line)
+        if match:
+            name = match.group(1).strip()
+            key = name.lower()
+            known = key in speakers or key in ("syndinerd", "assistant", "user")
+            if not speakers or known:
+                if not speakers:
+                    speakers.add(key)
+                if current_name is not None:
+                    blocks.append((current_name, "\n".join(current_lines).strip()))
+                current_name = name
+                current_lines = [match.group(2)]
+                continue
+        if current_name is None:
+            if line.strip():
+                return raw  # unexpected shape — keep the original
+        else:
+            current_lines.append(line)
+    if current_name is not None:
+        blocks.append((current_name, "\n".join(current_lines).strip()))
+    nonempty = [(name, text) for name, text in blocks if text]
+    if not nonempty:
+        return raw
+    if nonempty[-1][0].lower() == "syndinerd":
+        peers = [(name, text) for name, text in nonempty if name.lower() != "syndinerd"]
+        if peers:
+            return peers[-1][1]
+    return nonempty[-1][1]
+
 
 # Local / info commands the LLM may emit instead of a plan expression
 # (see SYSTEM_PROMPT). Free-form phrasings of pairing, health checks,
@@ -689,7 +752,7 @@ def normalise_letter(user_text: str, *, timeout_seconds: float | None = None,
     LLM call deducts its reported usage from it, and a pairing with an
     empty ledger gets an immediate error without any LLM call.
     """
-    raw = (user_text or "").strip()
+    raw = latest_message_text((user_text or "").strip())
     if not raw:
         return {"op": "chat"}
 
