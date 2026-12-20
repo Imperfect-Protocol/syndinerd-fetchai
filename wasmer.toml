@@ -7,7 +7,7 @@ readme = "README.md"
 entrypoint = "run"
 
 [dependencies]
-"sadhbh-c0d3/fetch-agent" = "=0.1.7"
+"sadhbh-c0d3/fetch-agent" = "=0.1.8"
 
 [fs]
 "/app" = "./"
@@ -20,4 +20,4 @@ runner = "https://webc.org/runner/wasi"
 [command.annotations.wasi]
 atom = "sadhbh-c0d3/fetch-agent:python"
 main-args = ["/app/wasmer_main.py"]
-env = ["PYTHONEXECUTABLE=/bin/python3.13", "PYTHONPATH=/vendor:/app", "SSL_CERT_DIR=/etc/ssl/certs", "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"]
+env = ["PYTHONEXECUTABLE=/bin/python3.13", "PYTHONPATH=/vendor:/app", "SSL_CERT_DIR=/etc/ssl/certs", "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt", "AGENT_PUBLIC_URL=https://syndinerd-agent.imperfectprotocol.ie"]

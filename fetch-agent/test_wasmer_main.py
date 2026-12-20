@@ -72,8 +72,8 @@ class WasmerMainTests(unittest.TestCase):
             # outside WASIX custom is opt-in
             self.assertIsNone(wasmer_agent.custom_endpoint())
             os.environ["AGENT_CONNECTION"] = "custom"
-            self.assertEqual(wasmer_agent.custom_endpoint(),
-                             "https://syndinerd-agent.imperfectprotocol.ie/submit")
+            # Custom mode requires an explicit public URL
+            self.assertIsNone(wasmer_agent.custom_endpoint())
             os.environ["AGENT_PUBLIC_URL"] = "https://example.test/"
             self.assertEqual(wasmer_agent.custom_endpoint(), "https://example.test/submit")
             os.environ["AGENT_CUSTOM_ENDPOINT"] = "https://direct.test/submit"
@@ -91,13 +91,21 @@ class WasmerMainTests(unittest.TestCase):
 
     def test_inspector_endpoint_returns_wasmer_inspector_url(self) -> None:
         ua = wasmer_main.agent
-        response = asyncio.run(ua.handle_rest("GET", "/inspector", None))
-        self.assertIn("https://agentverse.ai/inspect/?uri=https%3A//syndinerd-agent.imperfectprotocol.ie",
-                      response.url)
-        self.assertIn(ua.address, response.url)
-        root = asyncio.run(ua.handle_rest("GET", "/", None))
-        self.assertEqual(root.status, "ok")
-        self.assertEqual(root.inspector, response.url)
+        orig = os.environ.get("AGENT_PUBLIC_URL")
+        os.environ["AGENT_PUBLIC_URL"] = "https://example.test"
+        try:
+            response = asyncio.run(ua.handle_rest("GET", "/inspector", None))
+            self.assertIn("https://agentverse.ai/inspect/?uri=https%3A//example.test",
+                          response.url)
+            self.assertIn(ua.address, response.url)
+            root = asyncio.run(ua.handle_rest("GET", "/", None))
+            self.assertEqual(root.status, "ok")
+            self.assertEqual(root.inspector, response.url)
+        finally:
+            if orig is None:
+                os.environ.pop("AGENT_PUBLIC_URL", None)
+            else:
+                os.environ["AGENT_PUBLIC_URL"] = orig
 
     def test_admin_stop_start_without_mailbox_custom_mode(self) -> None:
         from types import SimpleNamespace

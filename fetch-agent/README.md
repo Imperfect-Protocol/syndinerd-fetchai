@@ -29,25 +29,24 @@ The live agent is `sadhbh-c0d3/syndinerd-agent` on Wasmer Edge at
 `https://syndinerd-agent.imperfectprotocol.ie` (Agentverse **Custom**
 connection, endpoint `/submit`, no mailbox polling). It runs on the
 `sadhbh-c0d3/fetch-agent` WASIX runtime package (source: `../wasmer-agent/`,
-current `0.1.7`).
+current `0.1.8`).
 
 ```bash
 # 1. Publish the runtime package (only when wasmer-agent/ changed; bump version first)
 cd ../wasmer-agent && ./build.sh && wasmer publish
 
 # 2. Point root wasmer.toml at the new runtime version + bump app version
-#    "sadhbh-c0d3/fetch-agent" = "=0.1.7"
+#    "sadhbh-c0d3/fetch-agent" = "=0.1.8"
 
-# 3. Build dist/ and deploy the app
-cd /Users/sadhbh/src/ImperfectProtocol/shipmas-starter
-make build
-cd dist && wasmer deploy --non-interactive --publish-package
+# 3. Assemble wasmer-bundle/ and deploy the app (from the repo root)
+./build-wasmer.sh
+cd wasmer-bundle && wasmer deploy --non-interactive --publish-package
 
 # 4. Verify / control
-./skynerd_wasmer.sh status
-./skynerd_wasmer.sh info
-./skynerd_wasmer.sh ready
-ADMIN_APIKEY=... ./skynerd_wasmer.sh stop|start
+./syndinerd_wasmer.sh status
+./syndinerd_wasmer.sh info
+./syndinerd_wasmer.sh ready
+ADMIN_APIKEY=... ./syndinerd_wasmer.sh stop|start
 ```
 
 **Cloudflare DNS setup** (for `syndinerd-agent.imperfectprotocol.ie`):
@@ -58,7 +57,7 @@ TTL Auto. Wasmer Edge terminates TLS. If you turn the orange-cloud proxy on,
 use SSL/TLS **Full (strict)** and exempt `/submit`, `/connect`,
 `/disconnect`, `/agent_info`, `/admin/*`, `/`, `/inspector` from WAF/bot
 challenges and caching. Then open the Inspector URL from
-`./skynerd_wasmer.sh inspector` → **Connect → Custom** →
+`./syndinerd_wasmer.sh inspector` → **Connect → Custom** →
 `https://syndinerd-agent.imperfectprotocol.ie/submit`.
 
 Full step-by-step instructions (runtime package build/publish, app deploy,
