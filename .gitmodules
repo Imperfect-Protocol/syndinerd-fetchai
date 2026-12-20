@@ -1,0 +1,3 @@
+[submodule "wasmer-agent"]
+	path = wasmer-agent
+	url = git@github.com:Imperfect-Protocol/wasmer-fetch-agent.git
