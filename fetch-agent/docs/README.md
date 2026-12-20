@@ -138,7 +138,7 @@ It contains no app code. Source lives in `../wasmer-agent/`.
    ```toml
    [package]
    name = "sadhbh-c0d3/syndinerd-agent"
-   version = "0.1.16"          # bump for every deploy
+   version = "0.1.18"          # bump for every deploy
 
    [dependencies]
    "sadhbh-c0d3/fetch-agent" = "=0.1.8"

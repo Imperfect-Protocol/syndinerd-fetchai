@@ -27,7 +27,7 @@ compute economy numbers locally; the God is the only authority.
 ## Local quickstart
 
 ```bash
-cp .env.example .env
+cp fetch-agent/.env.example fetch-agent/.env
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r fetch-agent/requirements.txt
 
@@ -51,7 +51,8 @@ make build                       # assemble Agentverse dist/
 make build-wasmer                # assemble Wasmer wasmer-bundle/
 ```
 
-Required environment variables (see `.env.example`): `AGENT_SEED`,
+Required environment variables (see `fetch-agent/.env.example` for local runs
+and root `.env.example` for the Wasmer bundle): `AGENT_SEED`,
 `SYNDINERD_AGENT_URL`, `SYNDINERD_API_KEY` (and optionally `SYNDINERD_CODE`,
 `NEBIUS_API_KEY`/`NEBIUS_MODEL_ID`, `MS_PROJECT_ID`/`MS_INGEST_KEY`).
 `ADMIN_APIKEY` is passed at request time only and is never stored in `.env`.

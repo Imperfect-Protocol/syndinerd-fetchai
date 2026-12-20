@@ -1,6 +1,6 @@
 [package]
 name = "sadhbh-c0d3/syndinerd-agent"
-version = "0.1.16"
+version = "0.1.18"
 description = "SyndiNERD Fetch.ai Agent - An agent that talks to Artificial God"
 license = "MIT"
 readme = "README.md"
