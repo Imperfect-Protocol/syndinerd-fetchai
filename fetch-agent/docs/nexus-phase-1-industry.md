@@ -159,3 +159,7 @@ START for non-residential kinds):
 **Verification (re-diff):** py_compile all modules; normalise 34 OK,
 simulator 22 OK, planner 14 OK, placement 46 OK, town_loop 24 OK, smoke
 16 OK, maptopng OK; `dist/` rebuilt.
+
+---
+
+Copyright (c) 2026 NERDCONF and Sadhbh Code and Imperfect Protocol

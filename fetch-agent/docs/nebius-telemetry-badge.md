@@ -75,3 +75,7 @@ Nebius Token Factory | <model id> | <latency> ms | <tokens> tok/s
   `ctx.logger` calls single-string; no `.env` changes.
 - NT-7 (app console surfacing) skipped — not trivial, no new UI invented
   per spec.
+
+---
+
+Copyright (c) 2026 NERDCONF and Sadhbh Code and Imperfect Protocol

@@ -136,3 +136,7 @@ python3 tools/maptopng.py /tmp/maps --out /tmp/pngs
 ```
 Default upscale is 8 (384×384); `--scale` overrides. The picked tile is
 marked magenta from the bundle's `local=` line; `--i/--j` override.
+
+---
+
+Copyright (c) 2026 NERDCONF and Sadhbh Code and Imperfect Protocol

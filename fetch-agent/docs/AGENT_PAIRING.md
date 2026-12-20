@@ -57,3 +57,7 @@ echoes them back in full after the join message.
 - **Pairing method** — the code remains the capability secret; what
   changes is only who carries it: the player's own chat instead of our
   deployment config.
+
+---
+
+Copyright (c) 2026 NERDCONF and Sadhbh Code and Imperfect Protocol

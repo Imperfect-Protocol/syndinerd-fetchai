@@ -173,3 +173,7 @@ ADMIN_APIKEY=... ./syndinerd_wasmer.sh start
 
 Override the base URL with `SYNDINERD_WASMER_URL` if needed.
 `ADMIN_APIKEY` is read from the shell environment only (never `.env`).
+
+---
+
+Copyright (c) 2026 NERDCONF and Sadhbh Code and Imperfect Protocol
