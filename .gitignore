@@ -9,6 +9,7 @@ __pycache__/
 *.pyc
 .vercel/
 dist/
+wasmer-bundle/
 .DS_Store
 data/*.json
 private_keys.json
