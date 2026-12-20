@@ -97,3 +97,7 @@ python3 test_smoke.py
 Once your agent is live, copy [`../ai-system/`](../ai-system/) (`AGENTS.md`, `PLAN.md`, `SHIP-LOG.md`, `NEXT-30-DAYS.md`, `.agents/skills/`) into your project root and connect the Merry Shipmas Builder MCP from `/ms/build` so your coding agent logs versions and generates your Day-7 `NEXT-30-DAYS.md` plan.
 
 Need help? Ask in `#help-fetch` at [merryshipmas.com/chat](https://merryshipmas.com/chat).
+
+---
+
+Copyright (c) 2026 NERDCONF and Sadhbh Code and Imperfect Protocol

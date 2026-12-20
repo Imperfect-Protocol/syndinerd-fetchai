@@ -236,3 +236,7 @@ committed to the repository, and `dist/` is gitignored.
 - `wasmer.toml`, `app.yaml`, `syndinerd_wasmer.sh` — Wasmer Edge app manifest + control script
 - `dist/` — generated clean deployment folder (do not edit; run `build-agent.sh` / `make build`)
 - `build-agent.sh`, `agent.sh` — build and local run/test helpers
+
+---
+
+Copyright (c) 2026 NERDCONF and Sadhbh Code and Imperfect Protocol

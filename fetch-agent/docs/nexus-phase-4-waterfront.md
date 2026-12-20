@@ -88,3 +88,7 @@ ASSETS rows (mirror of `buildings/*.ts`):
 - py_compile all modules OK.
 - normalise 43 OK, simulator 35 OK, planner 24 OK, placement 57 OK,
   town_loop 24 OK, smoke 28 OK; `dist/` rebuilt.
+
+---
+
+Copyright (c) 2026 NERDCONF and Sadhbh Code and Imperfect Protocol

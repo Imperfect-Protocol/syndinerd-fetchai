@@ -91,3 +91,7 @@ under two hard rules: every number, building name and day count is copied
 verbatim from the planner output, and the reply stays under the SLA. If the
 re-voice call fails, the raw plan text goes out unchanged. Dry is always
 better than late.
+
+---
+
+Copyright (c) 2026 NERDCONF and Sadhbh Code and Imperfect Protocol

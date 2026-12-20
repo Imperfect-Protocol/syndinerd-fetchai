@@ -39,3 +39,7 @@ The explanation is the point of the message: it should be the message.
 - `python3 -m py_compile agent.py town_loop.py`
 - unittest suites (`test_town_loop`, `test_placement`, `test_planner`,
   `test_simulator`, `test_normalise`, `test_smoke`) stay green.
+
+---
+
+Copyright (c) 2026 NERDCONF and Sadhbh Code and Imperfect Protocol

@@ -6,3 +6,7 @@
   - Add new tasks when scope appears; keep entries factual and small.
 - The authoritative economy is the SyndiNERD God (Convex) via `god_client.py`; do not add local economy/state authority in the agent.
 - Never write `.env` files or anything under `~/.*`. Keep secrets out of logs/output.
+
+---
+
+Copyright (c) 2026 NERDCONF and Sadhbh Code and Imperfect Protocol

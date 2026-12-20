@@ -219,3 +219,7 @@ The God in Convex keeps its single-command surface and stays the only
 authority. The planner is a *client-side strategy* — it could live in the
 web app's chat later with zero backend changes. That is the whole point of
 the proxy/voice split.
+
+---
+
+Copyright (c) 2026 NERDCONF and Sadhbh Code and Imperfect Protocol
