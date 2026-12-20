@@ -9,6 +9,16 @@ compute economy numbers locally; the God is the only authority.
 - Agent address: `agent1qv0n2atenmpqkpt6jdmq06thl4p9wracm0lpxzg0ymn26s0a29zp5zxf948`
 - Game / web client: https://syndinerd.imperfectprotocol.ie
 
+## Origin and attribution
+
+This repository is a detached fork of the Merry Shipmas starter
+[`nerdconf/shipmas-starter`](https://github.com/nerdconf/shipmas-starter)
+(`git@github.com:nerdconf/shipmas-starter.git`). It is an individual
+hackathon submission for Merry Shipmas and a Fetch.ai agent built
+specifically for the SyndiNERD game, so it is intentionally detached from the
+upstream starter's main branch and history. Thanks to NERDCONF for the
+original starter.
+
 ## Repository layout
 
 | Path | Purpose |
