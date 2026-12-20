@@ -37,7 +37,14 @@ class UAgentFactory:
         }
 
     def create(self, endpoint: str | None = None) -> Any:
-        from uagents import Agent, Protocol
+        from uagents import Agent
+
+        self._ensure_event_loop()
+        return self.attach(self._build_agent(Agent, endpoint))
+
+    def attach(self, agent: Any) -> Any:
+        """Attach the SyndiNERD chat protocol to an existing Agent instance."""
+        from uagents import Protocol
         from uagents_core.contrib.protocols.chat import (
             ChatAcknowledgement,
             ChatMessage,
@@ -47,8 +54,6 @@ class UAgentFactory:
             chat_protocol_spec,
         )
 
-        self._ensure_event_loop()
-        agent = self._build_agent(Agent, endpoint)
         chat_proto = Protocol(spec=chat_protocol_spec)
         handler = ChatProtocolHandler(
             chat_ack_cls=ChatAcknowledgement,

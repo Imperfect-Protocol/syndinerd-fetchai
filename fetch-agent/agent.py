@@ -396,9 +396,8 @@ async def handle_user_query(
     )
 
 
-def create_uagent(endpoint: str | None = None):
-    """Construct the uAgents Agent + Chat Protocol instance."""
-    factory = UAgentFactory(
+def _uagent_factory() -> UAgentFactory:
+    return UAgentFactory(
         extract_user_text=_COMMAND_PARSER.extract_user_text,
         match_local_command=_COMMAND_PARSER.match_local_command,
         strip_handle_prefix=_COMMAND_PARSER.strip_handle_prefix,
@@ -409,7 +408,16 @@ def create_uagent(endpoint: str | None = None):
         track_shipmas_user=track_shipmas_user,
         handle_user_query=handle_user_query,
     )
-    return factory.create(endpoint)
+
+
+def create_uagent(endpoint: str | None = None):
+    """Construct the uAgents Agent + Chat Protocol instance."""
+    return _uagent_factory().create(endpoint)
+
+
+def configure_uagent(existing_agent):
+    """Attach the Chat Protocol to a platform-provided Agent instance."""
+    return _uagent_factory().attach(existing_agent)
 
 
 def main() -> None:
@@ -422,11 +430,14 @@ def main() -> None:
     ).main()
 
 
-# Module-level agent instance: the Agentverse hosted runner detects this
-# variable. Wasmer runs its own entry (wasmer-agent/wasmer_main.py), which
-# builds its own instance — never on WASIX, so no stray agent there.
+# Module-level agent instance: the Agentverse hosted runner pre-creates and
+# injects `agent`; reuse it instead of creating a new Agent. Locally and on
+# Wasmer, build our own instance (Wasmer uses wasmer_main.py on WASIX).
 if sys.platform != "wasix":
-    agent = create_uagent()
+    if "agent" in globals():
+        configure_uagent(agent)
+    else:
+        agent = create_uagent()
 
 
 if __name__ == "__main__":

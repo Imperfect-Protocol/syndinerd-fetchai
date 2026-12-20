@@ -13,10 +13,10 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 rm -rf "$ROOT/dist"
 mkdir -p "$ROOT/dist"
 
-# Runtime files the hosted runner needs
+# Runtime files the hosted runner needs. Agentverse hosting only accepts
+# top-level .py files, so bundle the layered source tree into one agent.py.
 cd "$ROOT/fetch-agent"
-cp agent.py answer.py god_client.py llm_client.py fetch_users_ping.py normalise.py planner.py simulator.py town_loop.py env_config.py "$ROOT/dist/"
-cp -R agent_runtime live_loop llm normalisation pairing placement planning simulation town "$ROOT/dist/"
+python3 "$ROOT/tools/bundle_agent.py" "$ROOT/fetch-agent" "$ROOT/dist/agent.py"
 cp docs/README.md "$ROOT/dist/README.md"
 cp pyproject.toml "$ROOT/dist/"
 
