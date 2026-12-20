@@ -737,7 +737,7 @@ Added admin REST endpoints to the uAgent's ASGI server (inside
 Agentverse; `POST /admin/start` restarts `MailboxClient.run()` and marks it
 active. Optional `ADMIN_APIKEY` env gates the endpoints (`{"apikey": "..."}`
 or `{"token": "..."}`); default open. `ADMIN_APIKEY` is provided at runtime
-only (not in `.env`/`.env.example`); helper `skynerd_wasmer.sh start|stop`
+only (not in `.env`/`.env.example`); helper `syndinerd_wasmer.sh start|stop`
 calls the endpoints using the env var. Responses: `{"status": "stopped|already_stopped|started|
 already_started|unauthorized", "mailbox": "..."}`. Tests: 2 smoke tests
 (stop/start lifecycle with a fake mailbox client; ADMIN_TOKEN gating);
@@ -780,14 +780,14 @@ Bumped root app `wasmer.toml` to `0.1.12` depending on `fetch-agent@=0.1.7`,
 rebuilt `dist/`, and deployed app `sadhbh-c0d3/syndinerd-agent@0.1.12` (active
 v13 `dav_RrWI0tjub0w6`). Updated docs HOW TO in `wasmer-agent/README.md`,
 `fetch-agent/README.md`, `fetch-agent/docs/README.md`, root `README.md`, and
-`skynerd_wasmer.sh` help: runtime rebuild/publish, app build/deploy, Wasmer
+`syndinerd_wasmer.sh` help: runtime rebuild/publish, app build/deploy, Wasmer
 custom domain, Cloudflare DNS setup (CNAME `syndinerd-agent` ->
 `vgh0i6t5p3v3.id.wasmer.app`, DNS-only; orange-cloud proxy requires Full
 strict + path exemptions for `/submit`, `/connect`, `/disconnect`,
 `/agent_info`, `/admin/*`, `/`, `/inspector`), Agentverse Custom connect,
 admin endpoints and verification commands. Verified: package `wasmer package
 get` shows 0.1.7; live root/inspector/agent_info/submit ready on
-`https://syndinerd-agent.imperfectprotocol.ie`; `skynerd_wasmer.sh status`
+`https://syndinerd-agent.imperfectprotocol.ie`; `syndinerd_wasmer.sh status`
 and `ready` pass; smoke tests 38 OK; py_compile clean.
 
 ## normaliser-local-command-skills

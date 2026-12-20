@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # Control the deployed SyndiNERD uAgent on Wasmer Edge.
 #
-# Usage: ./skynerd_wasmer.sh <command>
+# Usage: ./syndinerd_wasmer.sh <command>
 #
 # ADMIN_APIKEY is read from the environment for start/stop (never from .env).
 set -euo pipefail
 
-BASE_URL="${SKYNERD_WASMER_URL:-https://syndinerd-agent.imperfectprotocol.ie}"
+BASE_URL="${SYNDINERD_WASMER_URL:-https://syndinerd-agent.imperfectprotocol.ie}"
 
 usage() {
   cat <<'EOF'
-Usage: ./skynerd_wasmer.sh <command>
+Usage: ./syndinerd_wasmer.sh <command>
 
 Commands:
   start       POST /admin/start — reconnect mailbox / mark agent active (needs ADMIN_APIKEY)
@@ -23,7 +23,7 @@ Commands:
 
 Environment:
   ADMIN_APIKEY       Required for start/stop (the agent's ADMIN_APIKEY)
-  SKYNERD_WASMER_URL Override base URL (default: https://syndinerd-agent.imperfectprotocol.ie)
+  SYNDINERD_WASMER_URL Override base URL (default: https://syndinerd-agent.imperfectprotocol.ie)
 EOF
 }
 
