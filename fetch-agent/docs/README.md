@@ -64,6 +64,39 @@ Responsibilities:
 - **Shipmas telemetry** — anonymous, hashed user pings to the Merry Shipmas
   ingest endpoint (`X-MS-Ingest-Key`), on real messages only.
 
+Local commands (handled inside the agent, never proxied to the God or LLM):
+
+- `self check` — liveness/health probe that stays entirely inside the agent
+  (no God, no LLM, no network, no telemetry): confirms the agent is alive and
+  reports time, uptime, whether the God/LLM are configured, pairing status and
+  pending-plan status. Works before pairing and even when unconfigured.
+- `self check nebius` — plain self check plus a live Nebius probe: asks the
+  LLM to say hello; times out after 15s and reports **service unavailable**.
+- `self check app` — plain self check plus a GET ping to the app's agent door
+  (`SYNDINERD_AGENT_URL/agent/identity`, using the paired code when present);
+  times out after 15s and reports **service unavailable**.
+- `join 0x…` — bind a town code; `whoami` — show the bound town (abbreviated
+  code only); `leave` — unbind.
+
+Admin REST endpoints on the uAgent's HTTP server (for the Wasmer deployment):
+
+- `POST /admin/stop` — disconnect the mailbox client (cancels its polling
+  loop) and mark the agent inactive; returns `{"status": "stopped",
+  "mailbox": "disconnected"}` (or `already_stopped`).
+- `POST /admin/start` — reconnect the mailbox client and mark the agent
+  active; returns `{"status": "started", "mailbox": "connected"}` (or
+  `already_started`).
+- Both accept an optional JSON body `{"apikey": "..."}` (or `{"token":
+  "..."}`); set `ADMIN_APIKEY` in the environment (never in `.env`) to
+  require it (otherwise unauthenticated). From the repo root:
+  `ADMIN_APIKEY=... ./skynerd_wasmer.sh start|stop`.
+- `AGENT_PUBLIC_URL` — public URL used for Custom mode and the logged
+  Agentverse inspector link (defaults to
+  `https://syndinerd-agent.imperfectprotocol.ie` under WASIX).
+- `AGENT_CUSTOM_ENDPOINT` — explicit full `/submit` endpoint override.
+- `AGENT_CONNECTION=mailbox|proxy` — disable Custom mode; outside WASIX
+  Custom mode is opt-in with `AGENT_CONNECTION=custom`.
+
 ## Try it
 
 1. Chat with the agent on **https://asi1.ai** (search for its handle) or via the
@@ -75,7 +108,115 @@ Responsibilities:
 
 ## Deployment & secrets
 
-Deployed on **Agentverse hosting** via `avctl`:
+### Wasmer Edge deployment (HOW TO)
+
+The live agent runs on **Wasmer Edge** in Agentverse **Custom** connection
+mode (public endpoint `https://syndinerd-agent.imperfectprotocol.ie/submit`,
+no mailbox polling).
+
+**Runtime package (`sadhbh-c0d3/fetch-agent`, current `0.1.7`)** — a
+universal Python 3.13 WASIX runtime with `uagents`, `uagents-core`,
+`python-dotenv`, a `grpc` stub and `vendor/wasmer_agent.py` (Custom mode,
+admin REST endpoints, health/inspector endpoints, remote `/connect` patch).
+It contains no app code. Source lives in `../wasmer-agent/`.
+
+1. **Rebuild + publish the runtime package** (only when `wasmer-agent/`
+   changed):
+
+   ```bash
+   cd ../wasmer-agent
+   # bump version in wasmer-agent/wasmer.toml first
+   ./build.sh
+   wasmer publish
+   wasmer package get sadhbh-c0d3/fetch-agent
+   ```
+
+2. **Point the app at the latest runtime** in root `wasmer.toml`:
+
+   ```toml
+   [package]
+   name = "sadhbh-c0d3/syndinerd-agent"
+   version = "0.1.12"          # bump for every deploy
+
+   [dependencies]
+   "sadhbh-c0d3/fetch-agent" = "=0.1.7"
+   ```
+
+3. **Assemble `dist/`** from the repo root. `build-agent.sh` copies the agent
+   source + this README + `.env` from the OS environment (or
+   `~/.syndinerd/set-vars.sh`), and `make build` copies `wasmer.toml` +
+   `app.yaml` into `dist/`:
+
+   ```bash
+   cd /Users/sadhbh/src/ImperfectProtocol/shipmas-starter
+   make build
+   ```
+
+   Required runtime secrets (injected from the OS env, never committed):
+   `AGENT_SEED`, `SYNDINERD_AGENT_URL`, `SYNDINERD_API_KEY`; optional
+   `NEBIUS_API_KEY` / `NEBIUS_MODEL_ID`, `MS_PROJECT_ID` / `MS_INGEST_KEY`.
+   `ADMIN_APIKEY` is **never** placed in `.env`; it is supplied only at
+   request time in the shell environment.
+
+4. **Deploy the app**:
+
+   ```bash
+   cd dist
+   wasmer deploy --non-interactive --publish-package
+   wasmer app get sadhbh-c0d3/syndinerd-agent
+   ```
+
+5. **Custom domain + Cloudflare DNS setup** (`syndinerd-agent.imperfectprotocol.ie`):
+   - Confirm the domain is attached to the Wasmer app (`aliases` / `domains`
+     in `wasmer app get sadhbh-c0d3/syndinerd-agent`).
+   - In **Cloudflare → imperfectprotocol.ie → DNS → Records**, create/verify:
+     - **Type:** `CNAME`
+     - **Name:** `syndinerd-agent`
+     - **Target:** Wasmer app permalink from `wasmer app get` (currently
+       `vgh0i6t5p3v3.id.wasmer.app`)
+     - **Proxy status:** **DNS only** (grey cloud) — the live setup. Wasmer
+       Edge terminates TLS and serves the uAgents endpoints directly. Do not
+       use `syndinerd-agent.wasmer.app`; that hostname is not assigned to
+       this app.
+     - **TTL:** Auto.
+   - Verify:
+
+     ```bash
+     dig +short syndinerd-agent.imperfectprotocol.ie CNAME
+     curl -sS https://syndinerd-agent.imperfectprotocol.ie/
+     curl -sS https://syndinerd-agent.imperfectprotocol.ie/agent_info
+     ```
+
+   - **If Cloudflare proxy (orange cloud) is enabled:** set SSL/TLS to
+     **Full (strict)**, preserve Host/SNI, do not cache API paths, and
+     exempt `/submit`, `/connect`, `/disconnect`, `/agent_info`,
+     `/admin/*`, `/`, `/inspector` from WAF Managed Challenges, Bot
+     Fight / Super Bot Fight Mode and rate limiting. Agentverse Inspector
+     POSTs `/connect` from the browser and ASI:One POSTs `/submit`; both
+     must reach Wasmer unmodified. DNS-only avoids these issues.
+
+6. **Connect Agentverse (Custom mode)**:
+   - Open the Inspector URL from `GET /inspector` (or `./skynerd_wasmer.sh inspector`).
+   - Choose **Connect → Custom** and enter
+     `https://syndinerd-agent.imperfectprotocol.ie/submit`.
+   - Confirm `GET /agent_info` reports `"agent_type": "custom"` and the
+     `/submit` endpoint.
+
+7. **Control and verify** from the repo root:
+
+   ```bash
+   ./skynerd_wasmer.sh status      # GET / health + agent address + inspector URL
+   ./skynerd_wasmer.sh info        # GET /agent_info
+   ./skynerd_wasmer.sh inspector   # print Agentverse inspector URL
+   ./skynerd_wasmer.sh ready       # HEAD /submit readiness probe
+   ADMIN_APIKEY=... ./skynerd_wasmer.sh stop
+   ADMIN_APIKEY=... ./skynerd_wasmer.sh start
+   ```
+
+   `ADMIN_APIKEY` is read from the shell environment only (never `.env`).
+   Override the base URL with `SKYNERD_WASMER_URL`.
+
+### Agentverse hosting (legacy avctl flow)
 
 ```bash
 ./build-agent.sh        # assembles dist/ from fetch-agent/ (source of truth)
@@ -90,5 +231,7 @@ committed to the repository, and `dist/` is gitignored.
 ## Repository map
 
 - `fetch-agent/` — agent source (this component's source of truth)
-- `dist/` — generated clean deployment folder (do not edit; run `build-agent.sh`)
+- `wasmer-agent/` — `sadhbh-c0d3/fetch-agent` runtime package source
+- `wasmer.toml`, `app.yaml`, `skynerd_wasmer.sh` — Wasmer Edge app manifest + control script
+- `dist/` — generated clean deployment folder (do not edit; run `build-agent.sh` / `make build`)
 - `build-agent.sh`, `agent.sh` — build and local run/test helpers

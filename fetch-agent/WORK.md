@@ -473,3 +473,431 @@ generated); boat picks a random valid water point. Other kinds keep the
 full weightmap (roll + weighted draw). Tests updated to the ReLU shapes
 and +3 dock/boat picker tests; placement 40 OK, all suites green, dist
 rebuilt.
+
+## nexus-phase-1-industry
+
+- **Who:** Fetch Agent session
+- **Started:** 2026-12-18
+- **Status:** Done (pre-staged 2026-12-18, then re-diffed/verified against the landed app source 2026-12-18)
+- **Details:** `/Users/sadhbh/.opencode/plan/SYNDINERD_MASTER.md` §Phase 1 + `/Users/sadhbh/.opencode/plan/NEXUS_BUILDATHLON_PHASES.md`
+
+The Syndinerd App session has not started P1-APP-2 / R0-2 / R1 yet (no
+`buildings/` scaffold, no phase-1 kinds in `god.ts`). Per the user's call
+(2026-12-18) the agent mirrors are PRE-STAGED against the phase spec and
+must be re-diffed/verified once the app source lands.
+
+- **P1-AGENT-1 — LLM vocabulary + synonyms — Done (pre-staged, 2026-12-18):**
+  `normalise.py` KINDS += `farm, factory, shopping_mall`; SYSTEM_PROMPT
+  KIND line lists them, synonym guidance adds grain farm -> farm,
+  plant/works -> factory, mall/shopping centre -> shopping_mall, plus a
+  phase-1 example. Tests: `test_phase1_kinds_accepted`,
+  `test_system_prompt_lists_phase1_kinds_and_synonyms`,
+  `test_phase1_plan_becomes_plan_town`; normalise 34 OK. (Also fixed the
+  committed ReLU constant red: `HEAT_WIDTH` was 6.0, restored to the
+  specified 4.0; placement 40 OK.)
+- **P1-AGENT-2 — Mirrors (simulator ASSETS + grain/goods income; planner
+  edges; placement footprints/rules) — Done (pre-staged, 2026-12-18):**
+  - `simulator.py`: ASSETS += farm (1800/6d/4 upkeep/4 staff, requires
+    town_hall), factory (2500/8d/8/10, requires farm), shopping_mall
+    (3000/10d/10/16, requires town_hall); labels (farm, factory, shopping
+    mall); PRIORITY chain order; `estimated_net_income` adds grain
+    (20/farm) -> goods (min(grain, 20/factory)) -> mall sales (min(pop,
+    60/mall, goods) × 6cr, requires a complete factory; surplus grain and
+    unsold goods rot).
+  - `planner.py`: RULES_GRAPH edges derive from ASSETS — farm (town_hall,
+    staff 4), factory (farm started, staff 10), shopping_mall (town_hall,
+    staff 16); mall road-connected-factory sales note beside the graph.
+  - `placement.py`: FOOTPRINTS += farm (9,9), factory (5,5),
+    shopping_mall (7,3); standard land validation; farm prefers grass then
+    flat terrain (`_height_spread` over the 49×49 serverheightmap) then
+    road proximity; factory/mall road proximity as other land kinds. The
+    task's old "heat factors" clause is superseded by the current ReLU
+    spatial-map pipeline (no per-kind factors).
+  - Tests: simulator ASSETS mirror + income chain + conversion cap +
+    ordering; planner phase-1 edges + staff/started-farm gating; placement
+    footprints + land/no-room + farm grass/flat preference. All suites
+    green (placement 46, normalise 34, simulator/planner/town_loop/smoke/
+    maptopng OK); py_compile clean; dist rebuilt.
+  - Details + re-diff checklist: [docs/nexus-phase-1-industry.md](docs/nexus-phase-1-industry.md).
+  - **Re-diff (2026-12-18, app source landed: `buildings/{farm,factory,
+    shopping-mall}.ts`, `ledger.ts`, `placement/spot-finder.ts`,
+    `people.ts`):** ASSETS values, synonyms, footprints, placement rules,
+    ledger numbers and the `/agent*` contract all verified against the app
+    source (details in docs/nexus-phase-1-industry.md "Re-diff results").
+    One gap found and fixed: the app's `peoplePer` caps (`blockedReason`)
+    were not mirrored — added `people_per` to simulator ASSETS for all
+    capped kinds (dock/yard/car_park 12, market 30, church 36, farm 24,
+    factory 20, mall 48), enforced the `1 + floor(max(0, population -
+    staff) / people_per)` cap in planner `_edge_satisfied` and simulator
+    `can_build` (housed population from complete hall/houses), with tests
+    (simulator 22, planner 14). All suites green; dist rebuilt.
+
+## nexus-phase-2-services
+
+- **Who:** Fetch Agent session
+- **Started:** 2026-12-18
+- **Status:** Done
+- **Completed:** 2026-12-18
+- **Details:** [docs/nexus-phase-2-services.md](docs/nexus-phase-2-services.md)
+
+P2-APP-2 + R2 landed (app WORK.md Done); mirrored and verified against the
+app source:
+- **P2-AGENT-1** — `normalise.py` KINDS += `dentist, hospital,
+  fire_services, police`; prompt KIND line + synonyms (dental -> dentist,
+  clinic -> hospital, fire station/fire brigade -> fire_services, police
+  station -> police); tests (normalise 37).
+- **P2-AGENT-2** — `simulator.py`: ASSETS rows for the four services
+  (cost/upkeep/buildDays/requires/people/people_per/welfare), labels,
+  PRIORITY; welfare rule mirrored (`welfare()` complete-only,
+  `capacity_multiplier = min(2, 1 + welfare/20)`, `housed_population =
+  floor(base provides × multiplier)`), `estimated_net_income` demand and
+  the `people_per` cap use the welfare-scaled population. `planner.py`:
+  RULES_GRAPH edges derive from ASSETS (staff-gated civic builds), and
+  `_read_state` mirrors the welfare-scaled population (staff gating and
+  people_per caps react to real welfare). `placement.py`: FOOTPRINTS +=
+  dentist (2,2), hospital (7,3), fire_services (4,2), police (2,2); generic
+  land + road frontage rules. Tests: simulator 27, planner 17, placement 49;
+  all suites green (normalise 37, town_loop 24, smoke 28), dist rebuilt.
+
+## agent-self-check
+
+- **Who:** Fetch Agent session
+- **Started:** 2026-12-18
+- **Status:** Done
+- **Completed:** 2026-12-18
+
+Added the local `self check` command (also `self-check` / `self_check` / with
+`@handle` prefix) so a deployed agent's liveness can be verified directly.
+Handled by `match_local_command` -> `_run_self_check` BEFORE any God/LLM
+routing; it makes no God call, no LLM call, no Agent Storage call and skips
+the Merry Shipmas telemetry ping (both in `handle_user_query` and the hosted
+`on_chat_message` path) — it never leaves the agent. The reply says "Agent is
+alive and kicking — self check passed" and reports time, uptime (since module
+load), god configured/not, llm configured(model)/not, pairing (town/day/
+abbreviated code or not paired), pending plan yes/no; status `ok` so the
+structured reply is titled SyndiNERD Agent. Works unpaired and unconfigured.
+Tests: 4 new smoke tests (local/no-God/no-identity/no-telemetry even with
+track_usage=True, LLM configured reported without calling it, prefix/variant
+matching, pairing reported without echoing the full code); smoke 20 OK.
+README updated; dist rebuilt (`agent.py` shipped).
+
+Follow-up (2026-12-18, user-directed): `self check` gained two service probes:
+- `self check nebius` — plain self check + asks Nebius to say hello
+  (`complete_sync("Say hello in one short sentence.", timeout_seconds=15)`);
+  reports `nebius: ok — replied "…" (model, N ms)`, `not configured`, or
+  `service unavailable`.
+- `self check app` — plain self check + GET ping to the app's agent door
+  (`GodClient.ping`: GET `SYNDINERD_AGENT_URL/agent/identity`, with the paired
+  code when present; any HTTP answer <500 counts as reachable); reports
+  `app: ok — HTTP <status> in N ms`, `not configured`, or `service
+  unavailable`.
+- Both probes have a hard 15s wall-clock timeout (`SELF_CHECK_TIMEOUT_SECONDS`,
+  enforced via a daemon thread so a hung socket cannot block) and respond
+  "**service unavailable** — timed out after 15s" with status
+  `service_unavailable`; the handler's outer SLA guard is extended for these
+  two commands so its 15s timeout returns the structured reply instead of the
+  generic SLA fallback. Unknown targets return a local usage message. Still no
+  telemetry ping; `self check app` contacts only the app, `self check nebius`
+  only the LLM.
+- Tests: 8 new smoke tests (15s constant, unknown target, nebius hello ok /
+  not configured / timeout, app GET ok / timeout / unreachable); smoke 28 OK.
+  README + dist updated.
+
+## nexus-phase-3-leisure
+
+- **Who:** Fetch Agent session
+- **Started:** 2026-12-18
+- **Status:** Done
+- **Completed:** 2026-12-18
+- **Details:** [docs/nexus-phase-3-leisure.md](docs/nexus-phase-3-leisure.md)
+
+P3-APP-1..3 + R3 landed (app WORK.md Done); mirrored and verified against
+the app source:
+- **P3-AGENT-1** — `normalise.py` KINDS += `park, cinema, stadium`; prompt
+  KIND line + synonyms (movie theatre/movie theater -> cinema, arena ->
+  stadium); tests (normalise 40).
+- **P3-AGENT-2** — `simulator.py`: ASSETS rows for park (300/2d/1 upkeep/
+  people 0/peoplePer 24/welfare 1), cinema (900/4d/4/5/20/leisure 3,
+  cap 30), stadium (5000/14d/12/12/60/leisure 1), labels, PRIORITY;
+  leisure income mirrored in `estimated_net_income` (units = pop//4,
+  cinema capped at 30 units, stadium uncapped; uses welfare-scaled housed
+  population); park welfare flows through the welfare population rule.
+  `planner.py`: RULES_GRAPH edges derive from ASSETS (park staff 0, cinema
+  5, stadium 12; requires town_hall; peoplePer caps enforced), park welfare
+  scales population in `_read_state`. `placement.py`: FOOTPRINTS += park
+  (3,3), cinema (3,2), stadium (7,7); generic land + road frontage. Tests:
+  simulator 31, planner 21, placement 52; all suites green (normalise 40,
+  town_loop 24, smoke 28), dist rebuilt.
+
+## nexus-phase-4-waterfront
+
+- **Who:** Fetch Agent session
+- **Started:** 2026-12-18
+- **Status:** Done
+- **Completed:** 2026-12-18
+- **Details:** [docs/nexus-phase-4-waterfront.md](docs/nexus-phase-4-waterfront.md)
+
+P4-APP-1..3 + R4 landed (app WORK.md Done); mirrored and verified against
+the app source:
+- **P4-AGENT-1** — `normalise.py` KINDS += `tourist_ship, car_mechanic`;
+  prompt KIND line + synonyms (tourist ship/small tourist ship/pleasure
+  boat -> tourist_ship; car mechanic/garage/mechanic -> car_mechanic);
+  tests (normalise 43).
+- **P4-AGENT-2** — `simulator.py`: ASSETS rows for tourist_ship (1800/4d/6
+  upkeep/requires dock/people 2/tourism 20) and car_mechanic (700/3d/3/
+  requires car_park/people 2/peoplePer 12/repairs 15), labels, PRIORITY;
+  tourism revenue (20/day per complete ship) + mechanic revenue (15/day
+  per complete mechanic while a complete car park stands) in
+  `estimated_net_income`; tourist-ship berth cap 2 per dock independent of
+  fishboats' 4 in `can_build`/`can_ever_build`. `planner.py`: RULES_GRAPH
+  edges (tourist ship: dock + staff 2 + max 2 per dock; car mechanic:
+  car_park + staff 2 + peoplePer 12). `placement.py`: FOOTPRINTS +=
+  tourist_ship (1,2) + car_mechanic (2,2); ON_WATER includes tourist_ship
+  (water footprint, dock-served, cheap boat pick path); `_serving_dock`
+  counts berths per kind (4 fishboats / 2 tourist ships per dock,
+  independent); car_mechanic generic land + road frontage. Tests:
+  simulator 35, planner 24, placement 57; all suites green (normalise 43,
+  town_loop 24, smoke 28), dist rebuilt. Note: app R4 error envelope
+  `{ok:false, error, message}` keeps the same `error` strings — god_client
+  unaffected.
+
+## nebius-telemetry-badge
+
+- **Who:** Fetch Agent session
+- **Started:** 2026-12-18
+- **Status:** Done
+- **Completed:** 2026-12-18
+- **Details:** [docs/nebius-telemetry-badge.md](docs/nebius-telemetry-badge.md)
+
+Surface REAL Nebius runtime telemetry (live model id, latency, tokens/s)
+as one badge line in LLM-backed replies only (`Nebius Token Factory |
+<model id> | <latency> ms | <tokens> tok/s`); never hardcoded/estimated;
+silence when telemetry missing; direct God-proxy replies get no badge.
+Bookkeeping (this chapter + docs/nebius-telemetry-badge.md) written before
+code per spec.
+
+- **NT-1** — `llm_client.py`: `telemetry_from_response(data, model_fallback,
+  latency_ms)` builds `{model, latency_ms, prompt_tokens, completion_tokens,
+  tokens_per_sec?}` from the live response only (`model` falls back to the
+  configured id; `tokens_per_sec` only when completion tokens > 0);
+  `complete_sync` measures latency around the HTTP call only and returns
+  `telemetry` (stub path has no telemetry).
+- **NT-2** — `normalise.py`: `_llm_text_call` measures latency around the
+  HTTP call and returns `(content, used_tokens, telemetry)`;
+  `normalise_letter()` adds `result["telemetry"]` on plan_town results
+  (chat/error unchanged); token-budget deduction semantics untouched.
+- **NT-3** — `agent.py`: `_telemetry_badge()` formats the one badge line
+  (omits tok/s when absent; empty when telemetry missing);
+  `run_god_task` appends it to plan_town replies (done/budget/stalled/
+  error). Direct God-proxy replies and `continue` resumes (no LLM call)
+  get no badge.
+- **NT-4** — hosting-compat sweep: no shipped runtime module has
+  `from __future__ import annotations` (verified grep + dist); all
+  `ctx.logger` calls single-string; no `.env` changes.
+- **NT-5** — tests: new `test_llm_client.py` (5: telemetry from live
+  response, config model fallback, tps omission, complete_sync telemetry,
+  stub no telemetry); `test_normalise.py` (+3: telemetry threaded,
+  repair-retry keeps successful call's telemetry, chat has no telemetry);
+  `test_smoke.py` (+4: badge line with mocked telemetry, differing mocked
+  telemetry → differing badge, tps omitted/no-telemetry silence, direct
+  God proxy no badge). Suites: normalise 46, llm_client 5, simulator 35,
+  planner 24, placement 57, town_loop 24, smoke 32 — all OK; dist rebuilt.
+- **NT-7** — app console surfacing skipped (not trivial, no new UI per
+  spec).
+
+## wasmer-wasix-package
+
+- **Who:** Fetch Agent session
+- **Started:** 2026-12-18
+- **Status:** Done
+- **Completed:** 2026-12-18
+
+Wasmer/WASIX packaging: new `shipmas-starter/wasmer-agent/` builds and
+publishes `sadhbh-c0d3/fetch-agent@0.1.1` (Python 3.13.15 WASIX runtime from
+`python/python@3.13.20` + WASIX wheels for uagents/uagents-core/
+python-dotenv in `/vendor` + grpc stub; no application code in the package). Root
+`wasmer.toml` depends on it (`module = "sadhbh-c0d3/fetch-agent:python"`,
+runs `/app/agent.py`), and `make build` copies `wasmer.toml` + `app.yaml`
+into `dist/`. `fetch-agent/agent.py` gained a WASIX-only guard skipping the
+blocking Almanac gRPC version probe in `Agent.__init__`. Verified:
+`make build`; `cd dist && wasmer run --net . -- --local-test "self check"`
+(god/llm configured from dist/.env); agent startup in WASIX with a dummy
+seed; published package import test; smoke tests green.
+
+## uagent-admin-rest
+
+- **Who:** Fetch Agent session
+- **Started:** 2026-12-19
+- **Status:** Done
+- **Completed:** 2026-12-19
+
+Added admin REST endpoints to the uAgent's ASGI server (inside
+`create_uagent()`): `POST /admin/stop` cancels the mailbox client's
+`_check_mailbox_loop` task(s) and best-effort marks the agent inactive on
+Agentverse; `POST /admin/start` restarts `MailboxClient.run()` and marks it
+active. Optional `ADMIN_APIKEY` env gates the endpoints (`{"apikey": "..."}`
+or `{"token": "..."}`); default open. `ADMIN_APIKEY` is provided at runtime
+only (not in `.env`/`.env.example`); helper `skynerd_wasmer.sh start|stop`
+calls the endpoints using the env var. Responses: `{"status": "stopped|already_stopped|started|
+already_started|unauthorized", "mailbox": "..."}`. Tests: 2 smoke tests
+(stop/start lifecycle with a fake mailbox client; ADMIN_TOKEN gating);
+smoke 34 OK. Verified live locally on port 8123 with curl: stop/start/stop.
+
+## wasmer-custom-mode
+
+- **Who:** Fetch Agent session
+- **Started:** 2026-12-19
+- **Status:** Done
+- **Completed:** 2026-12-19
+
+Moved the admin REST endpoints (`POST /admin/stop`, `POST /admin/start`) into
+the `sadhbh-c0d3/fetch-agent` Wasmer package (`wasmer-agent/wasmer_agent.py`
+-> `vendor/wasmer_agent.py`), together with a Custom-mode helper and a
+health endpoint. `fetch-agent/agent.py` now imports `wasmer_agent` when
+present: under WASIX it defaults to Custom connection mode (uAgent endpoint
+`https://syndinerd-agent.wasmer.app/submit`, no mailbox polling) and attaches
+the admin endpoints; outside WASIX it falls back to mailbox unless
+`AGENT_CONNECTION=custom`. `wasmer_agent.attach_admin` also adds `GET /`
+returning 200 (`{"status":"ok","agent":...}`) so Wasmer Edge health checks
+stop restarting the app. Package `sadhbh-c0d3/fetch-agent@0.1.4` published;
+app `sadhbh-c0d3/syndinerd-agent@0.1.8` deployed (Custom mode, active
+`dav_Ko6Iot9u3X49`). Verified: `agent_info` shows `agent_type: custom` +
+`/submit` endpoint; no mailbox client logs; root 200; admin stop/start
+return `{"status":"stopped|started","mailbox":"none"}` and toggle status
+inactive/active; readiness ready; 36 smoke tests OK.
+
+## wasmer-package-0.1.7-docs
+
+- **Who:** Fetch Agent session
+- **Started:** 2026-12-19
+- **Status:** Done
+- **Completed:** 2026-12-19
+
+Published latest runtime package `sadhbh-c0d3/fetch-agent@0.1.7` to Wasmer
+with corrected public URL default `https://syndinerd-agent.imperfectprotocol.ie`
+(`wasmer-agent/wasmer_agent.py`, `fetch-agent/agent.py`, smoke tests updated).
+Bumped root app `wasmer.toml` to `0.1.12` depending on `fetch-agent@=0.1.7`,
+rebuilt `dist/`, and deployed app `sadhbh-c0d3/syndinerd-agent@0.1.12` (active
+v13 `dav_RrWI0tjub0w6`). Updated docs HOW TO in `wasmer-agent/README.md`,
+`fetch-agent/README.md`, `fetch-agent/docs/README.md`, root `README.md`, and
+`skynerd_wasmer.sh` help: runtime rebuild/publish, app build/deploy, Wasmer
+custom domain, Cloudflare DNS setup (CNAME `syndinerd-agent` ->
+`vgh0i6t5p3v3.id.wasmer.app`, DNS-only; orange-cloud proxy requires Full
+strict + path exemptions for `/submit`, `/connect`, `/disconnect`,
+`/agent_info`, `/admin/*`, `/`, `/inspector`), Agentverse Custom connect,
+admin endpoints and verification commands. Verified: package `wasmer package
+get` shows 0.1.7; live root/inspector/agent_info/submit ready on
+`https://syndinerd-agent.imperfectprotocol.ie`; `skynerd_wasmer.sh status`
+and `ready` pass; smoke tests 38 OK; py_compile clean.
+
+## normaliser-local-command-skills
+
+- **Started:** 2026-12-19
+- **Status:** Done
+- **Completed:** 2026-12-19
+
+Free-form phrasings of agent commands now work end to end. The normaliser
+LLM learned an AGENT SKILLS table (pair/health/identity/leave/state/manual)
+emitting fixed forms: `(join 0xHEX)`, `self_check`, `whoami`, `leave`,
+`status`, `rules`. Python maps them in `normalise._special_form` and
+`agent.run_god_task` routes: local handlers, clean `status` God proxy, and
+a deterministic `rules` summary compiled from `simulator.ASSETS` (never an
+LLM answer). Unpaired senders now reach the normaliser
+(`agent._unpaired_dispatch`), so "0x… — connect that" pairs without the
+keyword. `match_local_command` gained a tolerant fallback (keyword +
+exactly one 0x-hex token) covering fences, backticks, quotes, punctuation,
+sentences. Prompt-length guard: `normalise.MAX_PROMPT_WORDS = 200`; longer
+messages return `prompt_too_long` without an LLM call. Verified: 236 tests
+OK (incl. new decorated-join, special-form, routing, word-limit tests).
+
+Follow-up (same day): the wasmer inspector patch crashed the Agentverse
+hosted runner (`'Agent' object has no attribute 'start_server'`, runner
+uAgents build lacks it). `create_uagent` now guards with `getattr` and
+returns early on hosted (platform manages serving); Wasmer/local still get
+the patched inspector URL. Verified: 236 tests OK, Agentverse start clean.
+
+## platform-split-entries
+
+- **Started:** 2026-12-19
+- **Status:** Done
+- **Completed:** 2026-12-19
+
+Split the two hosting platforms into explicit entry points and build
+folders — no more `if import succeeded` probing of wasmer_agent:
+- `fetch-agent/agent.py` = shared module AND Agentverse entry: zero Wasmer
+  knowledge; `create_uagent(endpoint=None)`; module-level `agent` guarded
+  to non-WASIX (the hosted runner preloads it).
+- `wasmer-agent/wasmer_main.py` = NEW Wasmer entry: WASIX almanac skip,
+  `create_uagent(endpoint=wasmer_agent.custom_endpoint())`, admin REST +
+  remote /connect via `attach_admin`, inspector URL patched onto
+  `start_server`, `agent.run()` under __main__.
+- Builds: `build-agent.sh` -> `dist/` (Agentverse only); NEW
+  `build-wasmer.sh` -> `wasmer-bundle/` (modules + wasmer_main.py +
+  wasmer.toml v0.1.13 with main-args /app/wasmer_main.py + app.yaml +
+  .env). Makefile: `make build|deploy` (Agentverse), `make
+  build-wasmer|deploy-wasmer` (Wasmer); `clean` clears both.
+- Wasmer-specific tests moved from test_smoke.py to NEW
+  test_wasmer_main.py (wired wasmer_main.agent).
+- Root cause fixed earlier in session: the wasmer start_server patch
+  crashed the Agentverse runner (`no attribute 'start_server'`) and my
+  first guard skipped chat-protocol registration (RuntimeError: Unable to
+  determine message model on every envelope).
+- Verified: 236 tests OK; Agentverse start clean; Wasmer v0.1.13 deployed,
+  GET / healthy with public inspector URL, /submit ready (HTTP 200
+  x-uagents-status: ready).
+
+## day-advance-phrasings
+
+- **Who:** Fetch Agent session
+- **Started:** 2026-12-19
+- **Status:** Done
+- **Completed:** 2026-12-19
+
+Task: deterministic quick-parser day-advance phrasings + LLM fallback
+prompt coverage.
+
+- **Task 1** — `normalise.py`: replaced `_QUICK_DAY_RE` / day handling in
+  `_quick_fragment` with one anchored regex: verbs `advance|next|move|skip|
+  progress|wait|go`, optional fillers `forward|ahead|the` around the
+  optional count (digits or `_QUICK_NUMBERS`; missing = 1), singular/plural
+  `day/days`; emits `next_day` / `next_day times N`. Mixed day+build wishes
+  return `None` so they stay with the LLM; negatives ("move the market",
+  "advance quickly", "next 5 days and a dock") fall through.
+- **Task 2** — `SYSTEM_PROMPT`: added extraction rule 8 covering day-advance
+  phrasings (`advance 5 days`, `next five days`, `move three days forward`,
+  `progress 2 days`, `skip a day`) -> `(next_day times N)` / bare
+  `next_day`, plus Examples entry `"Advance 5 days." -> (next_day times 5)`.
+- **Task 3** — `test_normalise.py`: extended
+  `test_deterministic_quick_plan_needs_no_llm` with all Task-1 phrases and
+  added `test_day_advance_quick_parser_negatives_fall_back` (no-LLM
+  invariant; unconfigured LLM -> `llm_not_configured`).
+- **Task 4** — Full suite: 240 tests OK. Fixed build scripts to bundle
+  `answer.py` (imported by `agent.py`); committed `6b57a4f`. Built `dist/`
+  and `wasmer-bundle/`. Wasmer app `0.1.15` deployed and verified: GET /
+  `status: ok`, `/agent_info` custom `/submit`, logs show `wasmer_main.py`
+  inspector URL startup. Agentverse deployed after `avctl auth login`:
+  `avctl hosting deploy -y` uploaded `answer.py` + `normalise.py` and
+  restarted agent `agent1qwuqrps8u49t6asess27zhwjq8qeashlu3zz7zye9jq6yj936qxsz03pgqn`.
+
+## collaboration-thread-word-count
+
+- **Who:** Fetch Agent session
+- **Started:** 2026-12-20
+- **Status:** Done
+- **Completed:** 2026-12-20
+
+Fixed the 200-word guard counting the whole multi-agent collaboration
+transcript instead of the latest turn. Kitana's wrapper repeats
+`Conversation so far:` with every turn, so inbound text grew 1368→1969→2390
+chars and word totals 230→331→401 while her latest messages shrank. Added
+`normalise.latest_message_text()` (parses the wrapper conservatively, learns
+speaker labels, strips the trailing `You are SyndiNERD...` instruction,
+returns the latest peer message; plain messages unchanged) and use it at the
+start of `normalise_letter` before the quick parser, word count and LLM call.
+Tests: `test_collaboration_thread_counts_only_latest_message` (260-word
+context + old turns + short latest `Wish: build town hall` reaches LLM with
+only the latest text, no `prompt_too_long`) and plain-message preservation.
+Verified: 242 tests OK; committed `0895122`; rebuilt `dist/` and
+`wasmer-bundle/`; deployed Agentverse (running) and Wasmer app `0.1.16`
+(root 200 `status: ok`).
+

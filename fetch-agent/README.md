@@ -21,7 +21,49 @@ The starter acknowledges Chat Protocol messages immediately, enforces a 15-secon
 - The town code is a capability (the 0x… code from the SyndiNERD console). Players bind themselves in chat: `@syndinerd join 0x…`. Unpaired senders are told to pair before any game command runs; there is no default town.
 - The agent never logs the API key or full code, and never computes economy numbers. The God (Convex) is the only authority.
 
-> **Keep your agent online for peer tests and judging:** A local `AGENT_MAILBOX=true` process stops replying when your laptop sleeps. Deploy this folder to Railway, Render, Fly.io, or Agentverse Hosted once your local test passes.
+> **Keep your agent online for peer tests and judging:** A local `AGENT_MAILBOX=true` process stops replying when your laptop sleeps. The SyndiNERD deployment runs on **Wasmer Edge** in Agentverse Custom mode (see [docs/README.md](docs/README.md#wasmer-edge-deployment-how-to)); you can also deploy to Railway, Render, Fly.io, or Agentverse Hosted.
+
+## Wasmer Edge deployment (HOW TO)
+
+The live agent is `sadhbh-c0d3/syndinerd-agent` on Wasmer Edge at
+`https://syndinerd-agent.imperfectprotocol.ie` (Agentverse **Custom**
+connection, endpoint `/submit`, no mailbox polling). It runs on the
+`sadhbh-c0d3/fetch-agent` WASIX runtime package (source: `../wasmer-agent/`,
+current `0.1.7`).
+
+```bash
+# 1. Publish the runtime package (only when wasmer-agent/ changed; bump version first)
+cd ../wasmer-agent && ./build.sh && wasmer publish
+
+# 2. Point root wasmer.toml at the new runtime version + bump app version
+#    "sadhbh-c0d3/fetch-agent" = "=0.1.7"
+
+# 3. Build dist/ and deploy the app
+cd /Users/sadhbh/src/ImperfectProtocol/shipmas-starter
+make build
+cd dist && wasmer deploy --non-interactive --publish-package
+
+# 4. Verify / control
+./skynerd_wasmer.sh status
+./skynerd_wasmer.sh info
+./skynerd_wasmer.sh ready
+ADMIN_APIKEY=... ./skynerd_wasmer.sh stop|start
+```
+
+**Cloudflare DNS setup** (for `syndinerd-agent.imperfectprotocol.ie`):
+create a **CNAME** record `syndinerd-agent` → Wasmer app permalink (from
+`wasmer app get sadhbh-c0d3/syndinerd-agent`, currently
+`vgh0i6t5p3v3.id.wasmer.app`), **Proxy status: DNS only (grey cloud)**,
+TTL Auto. Wasmer Edge terminates TLS. If you turn the orange-cloud proxy on,
+use SSL/TLS **Full (strict)** and exempt `/submit`, `/connect`,
+`/disconnect`, `/agent_info`, `/admin/*`, `/`, `/inspector` from WAF/bot
+challenges and caching. Then open the Inspector URL from
+`./skynerd_wasmer.sh inspector` → **Connect → Custom** →
+`https://syndinerd-agent.imperfectprotocol.ie/submit`.
+
+Full step-by-step instructions (runtime package build/publish, app deploy,
+Cloudflare, Agentverse Custom connect, admin endpoints, env vars) are in
+[docs/README.md](docs/README.md#wasmer-edge-deployment-how-to).
 
 ## Quickstart
 

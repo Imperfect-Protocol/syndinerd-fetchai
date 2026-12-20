@@ -422,6 +422,195 @@ class DockBoatPickerTests(unittest.TestCase):
                                              tiles, bmap, True, buildings, {}))
 
 
+class Phase1PlacementTests(unittest.TestCase):
+    def test_phase1_footprints(self) -> None:
+        self.assertEqual(placement.FOOTPRINTS["farm"], (9, 9))
+        self.assertEqual(placement.FOOTPRINTS["factory"], (5, 5))
+        self.assertEqual(placement.FOOTPRINTS["shopping_mall"], (7, 3))
+        # odd rot swaps axes
+        self.assertEqual(placement.rotated_footprint("shopping_mall", 0), (7, 3))
+        self.assertEqual(placement.rotated_footprint("shopping_mall", 1), (3, 7))
+
+    def test_phase1_land_kinds_place_on_dry_ground(self) -> None:
+        maps = _maps(all_grass())
+        for kind in ("farm", "factory", "shopping_mall"):
+            spot = placement.find_spot(kind, maps, founded_state())
+            self.assertIsNotNone(spot, kind)
+            self.assertNotIn("reason", spot)
+            rw, rh = placement.rotated_footprint(kind, spot["rot"])
+            for y in range(spot["j"], spot["j"] + rh):
+                for x in range(spot["i"], spot["i"] + rw):
+                    self.assertNotEqual(
+                        maps["roadsmap"]["values"][y * placement.SIZE + x], placement.WATER)
+
+    def test_phase1_land_kinds_need_room(self) -> None:
+        # only one dry tile in the sea: none of the phase-1 footprints fit
+        maps = _maps(island_sea())
+        for kind in ("farm", "factory", "shopping_mall"):
+            spot = placement.find_spot(kind, maps, founded_state())
+            self.assertIn("reason", spot or {}, kind)
+
+    def test_farm_prefers_grass(self) -> None:
+        tiles = [placement.GRAVEL] * (placement.SIZE * placement.SIZE)
+        for j in range(10, 31):
+            for i in range(30, 48):
+                tiles[j * placement.SIZE + i] = placement.GRASS
+        spot = placement.find_spot("farm", _maps(tiles), founded_state())
+        self.assertIsNotNone(spot)
+        self.assertNotIn("reason", spot)
+        rw, rh = placement.rotated_footprint("farm", spot["rot"])
+        for y in range(spot["j"], spot["j"] + rh):
+            for x in range(spot["i"], spot["i"] + rw):
+                self.assertEqual(tiles[y * placement.SIZE + x], placement.GRASS)
+
+    def test_farm_prefers_flat_ground(self) -> None:
+        maps = _maps(all_grass())
+        span = placement.SIZE + 1
+        heights = [float(x + y) for y in range(span) for x in range(span)]
+        for y in range(20, 31):
+            for x in range(20, 31):
+                heights[y * span + x] = 0.0
+        maps["serverheightmap"]["values"] = heights
+        spot = placement.find_spot("farm", maps, founded_state())
+        self.assertIsNotNone(spot)
+        self.assertNotIn("reason", spot)
+        # anchor inside the flat 11x11 vertex window (footprint spans 10 vertices)
+        self.assertIn(spot["i"], (20, 21))
+        self.assertIn(spot["j"], (20, 21))
+
+    def test_farm_height_spread_helper(self) -> None:
+        maps = _maps(all_grass())
+        span = placement.SIZE + 1
+        maps["serverheightmap"]["values"] = [0.0] * (span * span)
+        self.assertEqual(placement._height_spread(maps, 0, 0, 9, 9), 0.0)
+        maps["serverheightmap"]["values"][0] = 2.5
+        self.assertEqual(placement._height_spread(maps, 0, 0, 9, 9), 2.5)
+
+
+class Phase2PlacementTests(unittest.TestCase):
+    def test_phase2_footprints(self) -> None:
+        self.assertEqual(placement.FOOTPRINTS["dentist"], (2, 2))
+        self.assertEqual(placement.FOOTPRINTS["hospital"], (7, 3))
+        self.assertEqual(placement.FOOTPRINTS["fire_services"], (4, 2))
+        self.assertEqual(placement.FOOTPRINTS["police"], (2, 2))
+        # odd rot swaps axes
+        self.assertEqual(placement.rotated_footprint("hospital", 0), (7, 3))
+        self.assertEqual(placement.rotated_footprint("hospital", 1), (3, 7))
+        self.assertEqual(placement.rotated_footprint("fire_services", 1), (2, 4))
+
+    def test_phase2_land_kinds_place_on_dry_ground(self) -> None:
+        maps = _maps(all_grass())
+        for kind in ("dentist", "hospital", "fire_services", "police"):
+            spot = placement.find_spot(kind, maps, founded_state())
+            self.assertIsNotNone(spot, kind)
+            self.assertNotIn("reason", spot)
+            rw, rh = placement.rotated_footprint(kind, spot["rot"])
+            for y in range(spot["j"], spot["j"] + rh):
+                for x in range(spot["i"], spot["i"] + rw):
+                    self.assertNotEqual(
+                        maps["roadsmap"]["values"][y * placement.SIZE + x], placement.WATER)
+
+    def test_phase2_land_kinds_need_room(self) -> None:
+        # only one dry tile in the sea: none of the service footprints fit
+        maps = _maps(island_sea())
+        for kind in ("dentist", "hospital", "fire_services", "police"):
+            spot = placement.find_spot(kind, maps, founded_state())
+            self.assertIn("reason", spot or {}, kind)
+
+
+class Phase3PlacementTests(unittest.TestCase):
+    def test_phase3_footprints(self) -> None:
+        self.assertEqual(placement.FOOTPRINTS["park"], (3, 3))
+        self.assertEqual(placement.FOOTPRINTS["cinema"], (3, 2))
+        self.assertEqual(placement.FOOTPRINTS["stadium"], (7, 7))
+        self.assertEqual(placement.rotated_footprint("cinema", 1), (2, 3))
+
+    def test_phase3_land_kinds_place_on_dry_ground(self) -> None:
+        maps = _maps(all_grass())
+        for kind in ("park", "cinema", "stadium"):
+            spot = placement.find_spot(kind, maps, founded_state())
+            self.assertIsNotNone(spot, kind)
+            self.assertNotIn("reason", spot)
+            rw, rh = placement.rotated_footprint(kind, spot["rot"])
+            for y in range(spot["j"], spot["j"] + rh):
+                for x in range(spot["i"], spot["i"] + rw):
+                    self.assertNotEqual(
+                        maps["roadsmap"]["values"][y * placement.SIZE + x], placement.WATER)
+
+    def test_phase3_land_kinds_need_room(self) -> None:
+        maps = _maps(island_sea())
+        for kind in ("park", "cinema", "stadium"):
+            spot = placement.find_spot(kind, maps, founded_state())
+            self.assertIn("reason", spot or {}, kind)
+
+
+class Phase4PlacementTests(unittest.TestCase):
+    def _town_with_dock(self) -> tuple[list[int], dict, dict]:
+        tiles = coast_land()
+        dock = {"id": 1, "kind": "dock", "i": 43, "j": 10, "rot": 3}
+        maps = _maps(tiles)
+        state = founded_state([dock])
+        return tiles, maps, state
+
+    def test_phase4_footprints(self) -> None:
+        self.assertEqual(placement.FOOTPRINTS["tourist_ship"], (1, 2))
+        self.assertEqual(placement.FOOTPRINTS["car_mechanic"], (2, 2))
+        self.assertEqual(placement.rotated_footprint("tourist_ship", 0), (1, 2))
+        self.assertEqual(placement.rotated_footprint("tourist_ship", 1), (2, 1))
+
+    def test_car_mechanic_places_on_dry_land(self) -> None:
+        maps = _maps(all_grass())
+        spot = placement.find_spot("car_mechanic", maps, founded_state())
+        self.assertIsNotNone(spot)
+        self.assertNotIn("reason", spot)
+
+    def test_tourist_ship_floats_near_dock_and_refused_without(self) -> None:
+        tiles, maps, state = self._town_with_dock()
+        spot = placement.find_spot("tourist_ship", maps, state)
+        self.assertIsNotNone(spot)
+        self.assertNotIn("reason", spot)
+        # footprint wholly on water and served by the dock
+        rw, rh = placement.rotated_footprint("tourist_ship", spot["rot"])
+        for y in range(spot["j"], spot["j"] + rh):
+            for x in range(spot["i"], spot["i"] + rw):
+                self.assertEqual(tiles[y * placement.SIZE + x], placement.WATER)
+        served = placement._serving_dock(spot["i"], spot["j"], tiles,
+                                         state["buildings"], {}, "tourist_ship")
+        self.assertIsNotNone(served)
+        # no dock: refused
+        no_dock = placement.find_spot("tourist_ship", maps, founded_state())
+        self.assertIn("reason", no_dock or {})
+        self.assertIn("no dock serves", no_dock["reason"])
+
+    def test_tourist_ship_berths_independent_of_fishboats(self) -> None:
+        _tiles, maps, state = self._town_with_dock()
+        # 4 fishboats fill the fishboat berths, but tourist ships still fit
+        for n in range(placement.BOATS_PER_DOCK):
+            state["buildings"].append({"id": 10 + n, "kind": "fishboat",
+                                       "i": 45, "j": 10 + n, "rot": 0, "dockId": 1})
+        spot = placement.find_spot("tourist_ship", maps, state)
+        self.assertIsNotNone(spot)
+        self.assertNotIn("reason", spot)
+        # 2 tourist ships fill the tourist berths; a third is refused
+        for n in range(placement.TOURIST_SHIPS_PER_DOCK):
+            state["buildings"].append({"id": 20 + n, "kind": "tourist_ship",
+                                       "i": 45, "j": 14 + n, "rot": 0, "dockId": 1})
+        refused = placement.find_spot("tourist_ship", maps, state)
+        self.assertIn("reason", refused or {})
+        self.assertIn("no dock serves", refused["reason"])
+
+    def test_tourist_ship_heat_picker_uses_cheap_boat_path(self) -> None:
+        tiles, maps, state = self._town_with_dock()
+        picker = placement.HeatPicker("tourist_ship", maps, state)
+        self.assertTrue(all(v == 0.0 for v in picker.heat))
+        spot = picker.pick(attempt=0, rng=random.Random(0))
+        self.assertIsNotNone(spot)
+        self.assertIsNone(placement.validate(
+            "tourist_ship", spot["i"], spot["j"], spot["rot"],
+            tiles, placement._values(maps["buildingsmap"]), True,
+            state["buildings"], {}))
+
+
 class HeatPickerTests(unittest.TestCase):
     def _picker(self, tiles: list[int] | None = None, buildings: list[dict] | None = None,
                 founded: bool = True) -> placement.HeatPicker:

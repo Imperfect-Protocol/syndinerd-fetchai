@@ -25,8 +25,6 @@ window pinned at world origin (0,0). The picker still proposes founding
 spots (shore-first, row-major) and lets the God judge them.
 """
 
-from __future__ import annotations
-
 import hashlib
 import math
 import random
@@ -54,16 +52,36 @@ FOOTPRINTS: dict[str, tuple[int, int]] = {
     "car_park": (2, 2),
     "dock": (1, 1),
     "fishboat": (1, 1),
+    # nexus-phase-1-industry
+    "farm": (9, 9),
+    "factory": (5, 5),
+    "shopping_mall": (7, 3),
+    # nexus-phase-2-services
+    "dentist": (2, 2),
+    "hospital": (7, 3),
+    "fire_services": (4, 2),
+    "police": (2, 2),
+    # nexus-phase-3-leisure
+    "park": (3, 3),
+    "cinema": (3, 2),
+    "stadium": (7, 7),
+    # nexus-phase-4-waterfront
+    "tourist_ship": (1, 2),
+    "car_mechanic": (2, 2),
 }
 
 # Assets that demand water within reach (ASSETS[kind].needsWater).
-NEEDS_WATER = {"dock", "fishboat"}
+NEEDS_WATER = {"dock", "fishboat", "tourist_ship"}
+
+# Vessels that float ON water (footprint only, no plaza, dock-served).
+ON_WATER = {"fishboat", "tourist_ship"}
 
 # Facing names, rot -> the side the building's front faces (facingName).
 FACING = {0: "south", 1: "west", 2: "north", 3: "east"}
 
-# Berths per dock (god.ts: max 4 boats per dock).
+# Berths per dock: 4 fishing boats, 2 tourist ships (independent counters).
 BOATS_PER_DOCK = 4
+TOURIST_SHIPS_PER_DOCK = 2
 
 # Boat mooring reach: Chebyshev distance from the dock footprint.
 BOAT_REACH = 5
@@ -202,21 +220,24 @@ def _serving_dock(
     tiles: list[int],
     buildings: list[dict[str, Any]],
     bodies: dict[Any, set[int]],
+    kind: str = "fishboat",
 ) -> tuple[dict[str, Any], int] | None:
-    """The dock that would berth a boat at local tile (x, y): on the same
-    water body, within BOAT_REACH (Chebyshev), with a free berth. Nearest
-    dock wins, ties keep ledger order (servingDock)."""
+    """The dock that would berth a vessel of `kind` at local tile (x, y):
+    on the same water body, within BOAT_REACH (Chebyshev), with a free
+    berth of that kind (4 fishboats or 2 tourist ships per dock,
+    independent counters). Nearest dock wins, ties keep ledger order."""
     berthed: dict[Any, int] = {}
     for b in buildings:
-        if b.get("kind") == "fishboat":
+        if b.get("kind") == kind:
             did = b.get("dockId")
             berthed[did] = berthed.get(did, 0) + 1
+    berths_per_dock = BOATS_PER_DOCK if kind == "fishboat" else TOURIST_SHIPS_PER_DOCK
     best: dict[str, Any] | None = None
     best_dist: int | None = None
     for dock in buildings:
         if dock.get("kind") != "dock":
             continue
-        if berthed.get(dock.get("id"), 0) >= BOATS_PER_DOCK:
+        if berthed.get(dock.get("id"), 0) >= berths_per_dock:
             continue
         did = dock.get("id")
         body = bodies.get(did)
@@ -253,7 +274,7 @@ def validate(
     """Why a building cannot stand at this local spot — None if it can.
     Mirrors god.ts spotInvalid (plus foundAtCoords for founding)."""
     bodies = bodies if bodies is not None else {}
-    on_water = kind == "fishboat"
+    on_water = kind in ON_WATER
     rw, rh = rotated_footprint(kind, rot)
 
     if kind == "town_hall" and not founded:
@@ -292,7 +313,7 @@ def validate(
             if x < 0 or y < 0 or x >= SIZE or y >= SIZE or tiles[y * SIZE + x] == WATER:
                 return "the dock's road side must stand on dry land"
     if on_water:
-        served = _serving_dock(i, j, tiles, buildings, bodies)
+        served = _serving_dock(i, j, tiles, buildings, bodies, kind)
         if served is None:
             return "no dock serves this water (within 5 tiles, same water body, berth free)"
     return None
@@ -327,9 +348,10 @@ def candidates(kind: str, maps: dict[str, Any], state: dict[str, Any]) -> list[d
 
     Deterministic: same maps + state -> same order. Scoring mirrors the
     God's spirit: docks prefer the shore then road proximity; land
-    buildings prefer road proximity; founding prefers the shore; boats
-    prefer the nearest serving dock. Enumeration order (row-major, rot
-    0..3) breaks ties.
+    buildings prefer road proximity; farm prefers grass then flat ground
+    then road proximity; founding prefers the shore; boats prefer the
+    nearest serving dock. Enumeration order (row-major, rot 0..3) breaks
+    ties.
     """
     fit = scan_tiles(kind, maps, state)
     tiles = _values(maps.get("roadsmap"))
@@ -339,13 +361,13 @@ def candidates(kind: str, maps: dict[str, Any], state: dict[str, Any]) -> list[d
     roads_present = any(t == ROAD for t in tiles)
     road_dt = _chebyshev_dt(tiles) if roads_present else None
 
-    found: list[tuple[tuple[int, ...], dict[str, Any]]] = []
+    found: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     for j in range(SIZE):
         for i in range(SIZE):
             for rot in fit.get((i, j), ()):
                 x, y = god_coords(i, j, kind, rot)
-                if kind == "fishboat":
-                    served = _serving_dock(i, j, tiles, buildings, bodies)
+                if kind in ON_WATER:
+                    served = _serving_dock(i, j, tiles, buildings, bodies, kind)
                     dist = served[1] if served else _INF
                     key = (dist,)
                 elif kind == "town_hall" and not founded:
@@ -360,11 +382,37 @@ def candidates(kind: str, maps: dict[str, Any], state: dict[str, Any]) -> list[d
                     if kind in NEEDS_WATER:
                         water_near = _water_near(i, j, kind, rot, tiles)
                         key = (0 if water_near else 1, prox)
+                    elif kind == "farm":
+                        # dry land, preferring grass (plains) then flat
+                        # ground (small height spread), then road frontage
+                        rw, rh = rotated_footprint(kind, rot)
+                        grass = sum(
+                            1 for yy in range(j, j + rh) for xx in range(i, i + rw)
+                            if tiles[yy * SIZE + xx] == GRASS
+                        )
+                        key = (rw * rh - grass,
+                               round(_height_spread(maps, i, j, rw, rh), 6),
+                               prox)
                     else:
                         key = (prox,)
                 found.append((key, {"i": i, "j": j, "rot": rot, "x": x, "y": y, "facing": FACING[rot % 4]}))
     found.sort(key=lambda pair: pair[0])
     return [cand for _key, cand in found]
+
+
+def _height_spread(maps: dict[str, Any], i: int, j: int, rw: int, rh: int) -> float:
+    """Max-min terrain height across a footprint's (rw+1)×(rh+1) vertices
+    (the 49×49 per-vertex serverheightmap). 0 when the map is absent."""
+    height = _values(maps.get("serverheightmap"))
+    span = SIZE + 1
+    if len(height) < span * span:
+        return 0.0
+    values = [
+        float(height[(j + dv) * span + (i + du)])
+        for dv in range(rh + 1) for du in range(rw + 1)
+        if 0 <= i + du < span and 0 <= j + dv < span
+    ]
+    return max(values) - min(values) if values else 0.0
 
 
 def _water_near(i: int, j: int, kind: str, rot: int, tiles: list[int]) -> bool:
@@ -436,7 +484,7 @@ MAX_RADIUS = 12
 NO_FEATURE_DISTANCE = 49
 
 HEAT_K = 6.0
-HEAT_WIDTH = 6.0
+HEAT_WIDTH = 4.0
 MERGE_SENSITIVITY = 8.0
 
 
@@ -684,7 +732,7 @@ class HeatPicker:
         # per tile) and the invalid map, then the ReLU heat/cold and the
         # sigmoid merge. Docks and boats use cheaper special-case picking
         # and don't need the full heat/cold/weight fields.
-        if kind in ("dock", "fishboat"):
+        if kind == "dock" or kind in ON_WATER:
             self.heat = [0.0] * (SIZE * SIZE)
             self.cold = [float(v) for v in self.invalidmap]
             self.weights = [0.0] * (SIZE * SIZE)
@@ -710,7 +758,7 @@ class HeatPicker:
         tried = frozenset((int(i), int(j), int(r)) for i, j, r in exclude)
         if self.kind == "dock":
             return self._pick_dock(rng, tried=tried)
-        if self.kind == "fishboat":
+        if self.kind in ON_WATER:
             return self._pick_boat(rng, tried=tried)
         primary, secondary = (self.roll_spots, self.draw_spots) if attempt % 2 == 0 \
             else (self.draw_spots, self.roll_spots)
@@ -761,7 +809,7 @@ class HeatPicker:
         rng: Any,
         tried: frozenset[tuple[int, int, int]] = frozenset(),
     ) -> dict[str, Any] | None:
-        """Boat: pick a random valid point (water tile served by a dock)."""
+        """Boat/tourist ship: pick a random valid point (water served by a dock)."""
         valid_tiles = [
             (i, j) for (i, j), rots in self.by_tile.items()
             if any((i, j, rot) not in tried for rot in rots)
