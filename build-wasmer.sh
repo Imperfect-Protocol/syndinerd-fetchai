@@ -15,7 +15,8 @@ mkdir -p "$ROOT/wasmer-bundle"
 
 # Shared agent modules (identical sources as the Agentverse build)
 cd "$ROOT/fetch-agent"
-cp agent.py answer.py god_client.py llm_client.py fetch_users_ping.py normalise.py pairing.py planner.py simulator.py town_loop.py placement.py "$ROOT/wasmer-bundle/"
+cp agent.py answer.py god_client.py llm_client.py fetch_users_ping.py normalise.py planner.py simulator.py town_loop.py env_config.py "$ROOT/wasmer-bundle/"
+cp -R agent_runtime live_loop llm normalisation pairing placement planning simulation town "$ROOT/wasmer-bundle/"
 
 # Wasmer entry point (Custom mode + admin REST + inspector wiring)
 cp "$ROOT/wasmer-agent/wasmer_main.py" "$ROOT/wasmer-bundle/"
